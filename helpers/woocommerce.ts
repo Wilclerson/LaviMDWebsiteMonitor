@@ -17,10 +17,17 @@ export interface WooOrder {
   line_items: Array<{ name: string; quantity: number; total: string }>;
 }
 
+/**
+ * The identity an order must prove before this code will modify it.
+ *
+ * Deliberately just the two credentials plus a time bound — the billing name
+ * used to be part of this and was removed, because a value anyone could type
+ * does not make the check safer.
+ */
 export interface OrderIdentity {
+  /** Must equal the order's billing email exactly (case-insensitive). */
   email: string;
-  firstName: string;
-  lastName: string;
+  /** Must appear in the order's customer note. */
   marker: string;
   /** Only orders created within this window are eligible for cleanup. */
   maxAgeMinutes: number;
@@ -42,6 +49,15 @@ export class OrderCleanupError extends Error {
  * single most important guard in this file.
  */
 const CANCELLABLE_STATUSES = new Set(['pending', 'failed', 'on-hold', 'checkout-draft']);
+
+/**
+ * Hard ceiling on how many orders one cleanup sweep may cancel.
+ *
+ * Each run creates at most one order, and the stranded-order sweep should find
+ * at most a few. Anything beyond this means the identity check is matching too
+ * broadly, and the safe response is to stop rather than continue.
+ */
+const MAX_CANCELLATIONS_PER_SWEEP = 5;
 
 /**
  * Thin, safety-first WooCommerce REST client.
@@ -133,58 +149,76 @@ export class WooCommerceClient {
   /**
    * Decides whether an order is unambiguously one of ours.
    *
-   * Every condition must hold. The email alone is not enough: a real customer
-   * could conceivably use the monitoring address, and a bug in the identity
-   * logic would cancel a paying customer's order. The marker in the customer
-   * note is the strongest signal, so an order carrying it needs only the email
-   * to match; without the marker, the name must match too.
+   * **Both `TEST_EMAIL` and `MONITORING_MARKER` must match.** Neither alone is
+   * sufficient, and there is no fallback path:
+   *
+   * - Email alone is not enough. A human could type the monitoring address into
+   *   a real order, and the address is guessable by anyone reading this repo.
+   * - Marker alone is not enough. It lives in a free-text customer note.
+   *
+   * An earlier revision accepted "email + matching billing name" when the
+   * marker was absent. That was removed: the name is `Website Monitor`, which
+   * anyone could type, so it widened the set of orders this code was willing to
+   * cancel for no real safety gain. If the marker fails to attach, the run now
+   * reports a stranded order and asks a human to look, rather than guessing.
+   *
+   * Status and recency are additional guards, not alternatives. All four
+   * conditions must hold.
    */
   static isMonitoringOrder(
     order: WooOrder,
     identity: OrderIdentity,
   ): { ok: boolean; reason: string } {
-    const email = (order.billing?.email ?? '').trim().toLowerCase();
-    if (email !== identity.email.trim().toLowerCase()) {
+    const expectedEmail = identity.email.trim().toLowerCase();
+    if (!expectedEmail) {
+      return { ok: false, reason: 'TEST_EMAIL is not configured - refusing to match any order' };
+    }
+
+    const marker = identity.marker.trim();
+    if (!marker) {
       return {
         ok: false,
-        reason: `billing email "${email}" does not match the monitoring address`,
+        reason: 'MONITORING_MARKER is not configured - refusing to match any order',
+      };
+    }
+
+    const email = (order.billing?.email ?? '').trim().toLowerCase();
+    if (email !== expectedEmail) {
+      return { ok: false, reason: `billing email "${email}" is not the monitoring address` };
+    }
+
+    if (!(order.customer_note ?? '').includes(marker)) {
+      return {
+        ok: false,
+        reason:
+          `customer note does not contain the monitoring marker "${marker}" - ` +
+          'both the email AND the marker must match before an order can be cancelled',
       };
     }
 
     if (!CANCELLABLE_STATUSES.has(order.status)) {
       return {
         ok: false,
-        reason: `status "${order.status}" is beyond the monitoring lifecycle — refusing to touch it`,
+        reason: `status "${order.status}" is beyond the monitoring lifecycle - refusing to touch it`,
       };
     }
 
-    const ageMinutes = (Date.now() - Date.parse(`${order.date_created_gmt}Z`)) / 60_000;
-    if (!Number.isFinite(ageMinutes) || ageMinutes > identity.maxAgeMinutes) {
+    const createdMs = Date.parse(`${order.date_created_gmt}Z`);
+    if (!Number.isFinite(createdMs)) {
+      return { ok: false, reason: `unparseable creation date "${order.date_created_gmt}"` };
+    }
+    const ageMinutes = (Date.now() - createdMs) / 60_000;
+    if (ageMinutes > identity.maxAgeMinutes) {
       return {
         ok: false,
         reason: `order is ${Math.round(ageMinutes)} minutes old, outside the ${identity.maxAgeMinutes}-minute cleanup window`,
       };
     }
 
-    const hasMarker = (order.customer_note ?? '').includes(identity.marker);
-    if (hasMarker) return { ok: true, reason: 'matched monitoring marker in customer note' };
-
-    const firstName = (order.billing?.first_name ?? '').trim().toLowerCase();
-    const lastName = (order.billing?.last_name ?? '').trim().toLowerCase();
-    const nameMatches =
-      firstName === identity.firstName.toLowerCase() &&
-      lastName === identity.lastName.toLowerCase();
-
-    if (!nameMatches) {
-      return {
-        ok: false,
-        reason:
-          `no monitoring marker in the customer note and the billing name ` +
-          `"${firstName} ${lastName}" does not match "${identity.firstName} ${identity.lastName}"`,
-      };
-    }
-
-    return { ok: true, reason: 'matched monitoring email, name and recency window' };
+    return {
+      ok: true,
+      reason: 'matched monitoring email AND marker, within the cleanup window, still cancellable',
+    };
   }
 
   /**
@@ -206,15 +240,14 @@ export class WooCommerceClient {
       );
     }
 
-    const note = current.customer_note?.includes(identity.marker)
-      ? current.customer_note
-      : `${current.customer_note ?? ''}\n${identity.marker}`.trim();
-
+    /*
+     * Status is the only field written. An earlier revision also appended the
+     * marker to the customer note, but the marker is now a precondition for
+     * getting here at all — so that write was both redundant and an extra way
+     * to mutate an order. The smallest possible change is the safest one.
+     */
     const response = await this.api.put(`/orders/${orderId}`, {
-      data: {
-        status: 'cancelled',
-        customer_note: note,
-      },
+      data: { status: 'cancelled' },
     });
 
     if (!response.ok()) {
@@ -230,6 +263,13 @@ export class WooCommerceClient {
         `Order ${orderId} was not cancelled — status is "${updated.status}" after the update.`,
       );
     }
+
+    // eslint-disable-next-line no-console -- the cancelled order id is the audit trail.
+    console.log(
+      `[cleanup] CANCELLED monitoring order id=${updated.id} number=#${updated.number} ` +
+        `total=${updated.total} email=${updated.billing?.email} (${verdict.reason})`,
+    );
+
     return updated;
   }
 
@@ -265,6 +305,22 @@ export class WooCommerceClient {
         skipped.push({ order: candidate, reason: verdict.reason });
         continue;
       }
+
+      /*
+       * A circuit breaker, not a business rule. Each run creates exactly one
+       * order, so more than a handful of matches in a single sweep means the
+       * identity logic is wrong — and the right response to "I do not
+       * understand what I am looking at" is to stop touching production.
+       */
+      if (cancelled.length >= MAX_CANCELLATIONS_PER_SWEEP) {
+        throw new OrderCleanupError(
+          `Refusing to continue: already cancelled ${cancelled.length} orders in one sweep ` +
+            `(limit ${MAX_CANCELLATIONS_PER_SWEEP}). This suggests the identity check is matching ` +
+            'more than it should. Cancelled ids so far: ' +
+            `${cancelled.map((o) => o.id).join(', ')}. Investigate before re-running.`,
+        );
+      }
+
       cancelled.push(await this.cancelMonitoringOrder(candidate.id, identity));
     }
 
@@ -276,8 +332,6 @@ export class WooCommerceClient {
 export function defaultIdentity(maxAgeMinutes = 120): OrderIdentity {
   return {
     email: config.customer.email,
-    firstName: config.customer.firstName,
-    lastName: config.customer.lastName,
     marker: config.monitoringMarker,
     maxAgeMinutes,
   };

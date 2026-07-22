@@ -4,9 +4,9 @@ Production synthetic monitoring for the [lavimd.store](https://lavimd.store) Woo
 built with Playwright + TypeScript and deployed to [Checkly](https://checklyhq.com) as
 Infrastructure as Code.
 
-Four monitors run continuously against the live store: a checkout walk-through that never creates
-an order, a payment-handoff check that does (and cleans up after itself), a visual regression
-suite, and a Google Merchant Center landing-page audit.
+Six monitors run continuously against the live store: a checkout walk-through on desktop and mobile
+that never creates an order, a payment-handoff check that does (and cleans up after itself), visual
+regression, a Google Merchant Center landing-page audit, and a daily read-only back-office check.
 
 ---
 
@@ -16,119 +16,112 @@ suite, and a Google Merchant Center landing-page audit.
 .
 ├── checkly.config.ts              # Checkly IaC: monitors, schedules, alerts, retries
 ├── playwright.config.ts           # One project per monitor; Checkly runs these by name
-├── package.json
-├── tsconfig.json
-├── .eslintrc.json / .prettierrc.json
 ├── .env.example                   # Every variable, documented. Copy to .env
 │
 ├── helpers/
 │   ├── env.ts                     # Typed, validated configuration
-│   ├── fixtures.ts                # Test harness: diagnostics + LCP observer + page objects
+│   ├── fixtures.ts                # Harness: diagnostics + LCP observer + run context
+│   ├── monitor-context.ts         # Per-run state: failed step, product, metrics
+│   ├── alerting.ts                # Builds the failure payload that becomes the alert
 │   ├── diagnostics.ts             # Console / network / HTTP error collection
-│   ├── page-health.ts             # WordPress fatals, Woo notices, WAF challenges, blank pages
-│   ├── performance.ts             # TTFB, LCP, load time, response time + budgets
+│   ├── page-health.ts             # WP fatals, Woo notices, WAF challenges, blank pages
+│   ├── performance.ts             # TTFB, LCP, load, response + budget policy
+│   ├── products.ts                # Rotating product selection
 │   ├── overlays.ts                # Klaviyo / cookie / drawer dismissal
 │   ├── text.ts                    # Money and product-title parsing
-│   ├── structured-data.ts         # schema.org Product extraction (JSON-LD + microdata)
-│   ├── visual.ts                  # Screenshot stabilisation, dynamic-region masks
+│   ├── structured-data.ts         # schema.org audit (JSON-LD, microdata, Open Graph)
+│   ├── visual.ts                  # Screenshot stabilisation, masks, structural checks
 │   ├── woocommerce.ts             # Safety-first REST client (finds and cancels our orders)
-│   ├── journeys/
-│   │   └── checkout-journey.ts    # Shared product → cart → checkout walk-through
-│   └── pages/
-│       ├── product-page.ts
-│       ├── cart-page.ts
-│       ├── checkout-page.ts
-│       └── hosted-payment-page.ts
+│   ├── journeys/checkout-journey.ts   # Shared product → cart → checkout walk-through
+│   └── pages/                     # product · cart · checkout · hosted-payment · admin
 │
 ├── tests/
-│   ├── checkout-health.spec.ts    # Monitor #1
-│   ├── payment-handoff.spec.ts    # Monitor #2
-│   ├── visual-health.spec.ts      # Monitor #3
-│   ├── merchant-center.spec.ts    # Merchant Center Health
-│   └── visual-health.spec.ts-snapshots/   # Committed baselines
+│   ├── unit/order-identity.spec.ts    # 18 tests over the order-cancellation rules
+│   ├── checkout-health.spec.ts        # Monitor #1
+│   ├── payment-handoff.spec.ts        # Monitor #2
+│   ├── visual-health.spec.ts          # Monitor #3
+│   ├── merchant-center.spec.ts        # Merchant Center Health
+│   ├── admin-health.spec.ts           # Admin Health
+│   └── visual-health.spec.ts-snapshots/
 │
-└── .github/workflows/monitors.yml # Verify on PR, deploy to Checkly on main
+└── .github/workflows/monitors.yml
 ```
 
 ### How the storefront actually works
 
-The monitors were written against the real DOM, not against stock WooCommerce assumptions. Three
-things about this store drive most of the design:
+The monitors were written against the real DOM. Four things about this store drive most of the
+design:
 
 - **The buy box is custom.** Products render a bespoke tier-card UI (`button.lmd-tier`, `#lmdCta`)
   and the stock WooCommerce variation form is present but hidden. The two do **not** stay in sync:
   the tier UI posts its own variation id, so the hidden form's `variation_id` is unreliable. The
-  monitors therefore verify the cart by **price**, which is what actually proves the shopper got
-  the variation they were quoted.
+  cart is therefore verified by **price**, which is what actually proves the shopper got the
+  variation they were quoted.
 - **The cart is a WooCommerce Blocks cart**, hydrated client-side. Row elements appear before their
   contents, so the helpers wait for a row carrying a _price_ rather than for a row to merely exist.
-- **Checkout is FunnelKit** (`#wfacp_checkout_form`) with billing collapsed into shipping. Billing
-  address fields only exist once the "use a different billing address" toggle is checked.
+- **Checkout is FunnelKit** (`#wfacp_checkout_form`) with billing collapsed into shipping.
+- **Shipping is free over $150 and paid below it.** The free rate puts "Free" in the label; the paid
+  rate puts the amount in a sibling `.wfacp_shipping_price`. Both are handled.
 
 ---
 
 ## 2. Environment variables
 
-Copy `.env.example` to `.env` and fill it in. The same names are used by GitHub Actions and by
-Checkly, so there is one vocabulary everywhere. **Nothing here is ever committed** — `.env` is
-gitignored and the Checkly config reads secrets from the environment at deploy time.
+Copy `.env.example` to `.env`. The same names are used by GitHub Actions and Checkly. Nothing is
+committed — `.env` is gitignored and the Checkly config reads secrets from the environment at
+deploy time.
 
 ### Required
 
-| Variable                                                            | What it is                                                                                                                                                        |
-| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `BASE_URL`                                                          | Store root, e.g. `https://lavimd.store`                                                                                                                           |
-| `PRODUCT_URL`                                                       | The product the checkout monitors buy                                                                                                                             |
-| `EXPECTED_PAYMENT_DOMAIN`                                           | Hostname the checkout must hand off to. **Monitor #2 fails if the browser lands anywhere else** — this is the guard against a hijacked or misconfigured redirect. |
-| `TEST_EMAIL`                                                        | Synthetic customer's email; used to find monitoring orders for cleanup                                                                                            |
-| `TEST_PHONE`, `TEST_ADDRESS`, `TEST_CITY`, `TEST_STATE`, `TEST_ZIP` | Synthetic shipping address                                                                                                                                        |
-| `WC_API_URL`                                                        | e.g. `https://lavimd.store/wp-json/wc/v3`                                                                                                                         |
-| `WC_CONSUMER_KEY` / `WC_CONSUMER_SECRET`                            | WooCommerce REST key with **Read/Write**. Monitor #2 refuses to run without these.                                                                                |
-| `MONITORING_MARKER`                                                 | Unique string stamped into the order so cleanup can positively identify it                                                                                        |
-
-The customer name is fixed at **Website Monitor** in code, so a monitoring order is obvious at a
-glance in the WooCommerce order list.
+| Variable                                                            | What it is                                                                                       |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `BASE_URL`                                                          | Store root                                                                                       |
+| `PRODUCT_URL`                                                       | Fixed product for visual baselines. **Must not rotate** — changing it invalidates every snapshot |
+| `PRODUCT_URLS`                                                      | Comma-separated pool the checkout monitors rotate through                                        |
+| `EXPECTED_PAYMENT_DOMAIN`                                           | Hostname the checkout must hand off to. Monitor #2 fails if the browser lands anywhere else      |
+| `TEST_EMAIL`                                                        | Synthetic customer's email — one half of the cleanup credential                                  |
+| `TEST_PHONE`, `TEST_ADDRESS`, `TEST_CITY`, `TEST_STATE`, `TEST_ZIP` | Synthetic shipping address                                                                       |
+| `WC_API_URL`, `WC_CONSUMER_KEY`, `WC_CONSUMER_SECRET`               | WooCommerce REST key, Read/Write                                                                 |
+| `MONITORING_MARKER`                                                 | Stamped into the order's customer note — the other half of the cleanup credential                |
 
 ### Optional
 
-| Variable                      | Default       | What it does                                                         |
-| ----------------------------- | ------------- | -------------------------------------------------------------------- |
-| `MERCHANT_CENTER_URLS`        | `PRODUCT_URL` | Comma-separated product URLs to audit                                |
-| `TEST_COUNTRY`                | `US`          | ISO country for the synthetic address                                |
-| `MC_SCHEMA_REQUIRED`          | `true`        | Fail when a product page has no schema.org Product markup            |
-| `PERF_BUDGET_TTFB_MS`         | `1500`        | TTFB budget — a breach fails the run                                 |
-| `PERF_BUDGET_LCP_MS`          | `4000`        | LCP budget — a breach fails the run                                  |
-| `PERF_BUDGET_LOAD_MS`         | `30000`       | Load-time budget — warns only by default                             |
-| `PERF_ENFORCE_LOAD_BUDGET`    | `false`       | Make a load-time breach fail the run                                 |
-| `VISUAL_MAX_DIFF_PIXEL_RATIO` | `0.02`        | Visual diff tolerance                                                |
-| `SKIP_ORDER_CLEANUP`          | `false`       | Explicitly accept that Monitor #2 leaves orders behind               |
-| `VISUAL_HOSTED_PAYMENT`       | unset         | Opt Monitor #3 into placing its own order for a hosted-page baseline |
-| `ALERT_EMAIL`                 | unset         | Deploy-time only: creates the Checkly email alert channel            |
+| Variable                             | Default       | What it does                                           |
+| ------------------------------------ | ------------- | ------------------------------------------------------ |
+| `MERCHANT_CENTER_URLS`               | `PRODUCT_URL` | Product URLs to audit                                  |
+| `WP_ADMIN_USER`, `WP_ADMIN_PASSWORD` | unset         | Admin Health credentials; monitor skips without them   |
+| `MC_SCHEMA_REQUIRED`                 | `false`       | Whether _absent_ Product schema fails the run — see §6 |
+| `PERF_BUDGET_TTFB_MS`                | `1500`        | TTFB budget for cacheable pages                        |
+| `PERF_BUDGET_TTFB_UNCACHED_MS`       | `4000`        | TTFB budget for cart/checkout/admin                    |
+| `PERF_BUDGET_LCP_MS`                 | `4000`        | LCP budget                                             |
+| `PERF_BUDGET_LOAD_MS`                | `30000`       | Load-time budget                                       |
+| `PERF_ENFORCE_BUDGETS`               | `false`       | Make budget breaches fail rather than warn — see §7    |
+| `PERF_ENFORCE_LOAD_BUDGET`           | `false`       | Include load time in budget checks at all              |
+| `VISUAL_MAX_DIFF_PIXEL_RATIO`        | `0.02`        | Visual diff tolerance                                  |
+| `SKIP_ORDER_CLEANUP`                 | `false`       | Explicitly accept that Monitor #2 leaves orders behind |
+| `ALERT_EMAIL`                        | unset         | Deploy-time only: creates the Checkly alert channel    |
 
 ---
 
 ## 3. Local testing
 
 ```bash
-npm install
-cp .env.example .env    # then fill it in
+npm install && cp .env.example .env
 ```
 
-Run the monitors that never create an order:
+Everything that never creates an order:
 
 ```bash
-npm run test:checkout
+npm test
 ```
+
+The safety rules that decide whether a production order may be cancelled (no browser, ~1s):
 
 ```bash
-npm run test:merchant
+npm run test:unit
 ```
 
-```bash
-npm run test:visual
-```
-
-Prove the checkout monitor is stable, three consecutive runs:
+Three consecutive checkout runs on both devices:
 
 ```bash
 npm run test:stability
@@ -141,30 +134,14 @@ credentials so it can cancel what it creates:
 npm run test:handoff
 ```
 
-Other useful commands:
-
-```bash
-npm run verify
-```
-
-```bash
-npm run test:ui
-```
-
-```bash
-npm run report
-```
+Individual monitors: `test:checkout`, `test:checkout:desktop`, `test:checkout:mobile`,
+`test:visual`, `test:merchant`, `test:admin`.
 
 ### Visual baselines are platform-specific
 
-Playwright names baselines per platform (`homepage-visual-health-win32.png`). Baselines captured on
-Windows or macOS will **never** match Checkly, which runs Linux. The repository ships Linux
-baselines generated in CI. To regenerate them after an intentional design change, run the
-**Monitors** workflow from the Actions tab with `update_visual_baselines` checked — it regenerates
-on Linux and commits the result.
-
-Locally, `npm run visual:update` writes baselines for your own platform, which is fine for local
-work and is ignored by Checkly.
+Playwright names baselines per platform (`homepage-visual-health-win32.png`). Windows/macOS
+baselines will **never** match Checkly, which runs Linux. Regenerate on Linux by running the
+**Monitors** workflow with `update_visual_baselines` checked — it commits the result.
 
 ---
 
@@ -174,14 +151,6 @@ work and is ignored by Checkly.
 npx checkly login
 ```
 
-Set the deploy-time environment (these populate the checks' own environment variables):
-
-```bash
-export ALERT_EMAIL="alerts@yourdomain.com"
-```
-
-Preview what will change, then deploy:
-
 ```bash
 npm run checkly:deploy:preview
 ```
@@ -190,19 +159,11 @@ npm run checkly:deploy:preview
 npm run checkly:deploy
 ```
 
-Run the monitors on Checkly's infrastructure without deploying:
+CI deploys on every push to `main` once verification passes. Configure:
 
-```bash
-npm run checkly:test
-```
-
-### Continuous deployment
-
-`.github/workflows/monitors.yml` deploys on every push to `main` once verification passes. Configure
-in the repository:
-
-- **Secrets**: `CHECKLY_API_KEY`, `CHECKLY_ACCOUNT_ID`, `WC_CONSUMER_KEY`, `WC_CONSUMER_SECRET`
-- **Variables**: `BASE_URL`, `PRODUCT_URL`, `EXPECTED_PAYMENT_DOMAIN`, `TEST_*`,
+- **Secrets**: `CHECKLY_API_KEY`, `CHECKLY_ACCOUNT_ID`, `WC_CONSUMER_KEY`, `WC_CONSUMER_SECRET`,
+  `WP_ADMIN_USER`, `WP_ADMIN_PASSWORD`
+- **Variables**: `BASE_URL`, `PRODUCT_URL`, `PRODUCT_URLS`, `EXPECTED_PAYMENT_DOMAIN`, `TEST_*`,
   `MERCHANT_CENTER_URLS`, `MONITORING_MARKER`, `WC_API_URL`, `MC_SCHEMA_REQUIRED`, `ALERT_EMAIL`
 
 CI never runs Monitor #2 automatically — it creates a real order, so it is opt-in via
@@ -212,61 +173,73 @@ CI never runs Monitor #2 automatically — it creates a real order, so it is opt
 
 ## 5. The monitors
 
-| #   | Monitor                | Every  | Creates an order?        | Playwright project |
-| --- | ---------------------- | ------ | ------------------------ | ------------------ |
-| 1   | Checkout Health        | 30 min | **No**                   | `checkout-health`  |
-| 2   | Hosted Payment Handoff | 3 h¹   | **Yes**, then cancels it | `payment-handoff`  |
-| 3   | Visual Health          | 6 h    | No                       | `visual-health`    |
-| —   | Merchant Center Health | 6 h    | No                       | `merchant-center`  |
+| Monitor                      | Every  | Creates an order?        | Playwright project        |
+| ---------------------------- | ------ | ------------------------ | ------------------------- |
+| #1 Checkout Health (desktop) | 30 min | **No**                   | `checkout-health-desktop` |
+| #1 Checkout Health (mobile)  | 30 min | **No**                   | `checkout-health-mobile`  |
+| #2 Hosted Payment Handoff    | 3 h¹   | **Yes**, then cancels it | `payment-handoff`         |
+| #3 Visual Health             | 6 h    | No                       | `visual-health`           |
+| Merchant Center Health       | 6 h    | No                       | `merchant-center`         |
+| Admin Health                 | 24 h   | No — strictly read-only  | `admin-health`            |
 
-¹ Checkly's schedule steps are 1h/2h/3h/6h/12h/24h — there is no 4-hour option. 3h is the nearest
-value that does not _reduce_ coverage. Change `Frequency.EVERY_3H` to `EVERY_6H` in
-`checkly.config.ts` if eight synthetic orders a day is more churn than you want.
+¹ Checkly's schedule steps are 1h/2h/3h/6h/12h/24h; there is no 4-hour option. 3h is the nearest
+value that does not reduce coverage. Change `Frequency.EVERY_3H` in `checkly.config.ts` to
+`EVERY_6H` if eight synthetic orders a day is more churn than you want.
 
 ### Monitor #1 — Checkout Health
 
-Walks homepage → product → cart → checkout and stops one click short of paying.
+Homepage → product → cart → checkout, stopping one click short of paying. **Place Order is never
+clicked.**
 
-Verifies: homepage 200 and error-free; product title, price, images decoded, stock, variation
-selector, Add to Cart; first available variation selected; cart holds the right product, variation
-and quantity **at the right price**; checkout renders every billing and shipping field; the separate
-billing address toggle works; shipping methods with prices; the payment section; a matching order
-summary; and Place Order visible and enabled.
+Each run picks a **random product from `PRODUCT_URLS`** and runs on **both desktop and mobile** as
+two separate Checkly checks, so an alert names the device that broke and a mobile-only regression
+cannot hide behind a passing desktop run.
 
-Throughout, it asserts no uncaught JS errors, no failed store AJAX, no first-party 4xx or 5xx, no
-WordPress fatal errors, and no WooCommerce error notices.
+Verifies homepage 200 and error-free; product title, price, decoded images, stock, variation
+selector, Add to Cart; cart holds the right product, variation and quantity **at the right price**;
+every billing and shipping field; the separate-billing toggle; shipping methods **with prices**;
+the payment section; an order summary whose total covers subtotal + shipping; Place Order enabled.
 
-**Place Order is never clicked.**
+Throughout: no uncaught JS errors, no failed store AJAX, no first-party 4xx/5xx, no WordPress
+fatals, no WooCommerce error notices.
+
+Records **TTFB, LCP, total load time and response time** for every navigation, printed as a block
+at the end of the run and attached as JSON.
 
 ### Monitor #2 — Hosted Payment Handoff
 
-Runs the identical journey, then submits the order and follows the redirect to the external payment
-page.
+The identical journey, then submits the order and follows the redirect to the external payment page.
 
-Verifies: HTTPS; the landing host matches `EXPECTED_PAYMENT_DOMAIN`; no redirect loop; no 403/404/
-429/5xx; not blank; not a bot challenge; not stuck loading; the "Complete your order" heading; the
-merchant name; the order summary (product, quantity, shipping, and a total matching checkout); and
-both the PayPal and the Debit-or-Credit-Card options.
+Verifies HTTPS; host matches `EXPECTED_PAYMENT_DOMAIN`; no redirect loop; no 403/404/429/5xx; not
+blank; not a bot challenge; not stuck loading; the "Complete your order" heading; the merchant name;
+the order summary; and both the PayPal and Debit-or-Credit-Card options.
 
 **Nothing on the payment page is ever clicked and no payment details are ever entered.**
 
-Cleanup is layered so a real order cannot be stranded or, worse, the wrong order cancelled:
+#### Order-cleanup safety
 
-1. The run refuses to start unless it can clean up (credentials present, or `SKIP_ORDER_CLEANUP=true`).
-2. `MONITORING_MARKER` is stamped into the order's customer note before submission.
-3. Cleanup runs in `afterEach`, so it happens even when the payment page fails its assertions.
-4. Cancellation re-fetches each order and requires **all** of: matching billing email; a status of
-   `pending`/`failed`/`on-hold`; creation inside the cleanup window; and either the marker in the
-   customer note or a matching `Website Monitor` billing name. Anything already `processing` or
-   `completed` is refused outright.
-5. A separate sweep cancels monitoring orders stranded by an earlier crashed run.
+Cancellation requires **both `TEST_EMAIL` and `MONITORING_MARKER` to match**. Neither alone is
+sufficient and there is no fallback path:
 
-If cleanup cancels nothing after placing an order, the test **fails loudly** rather than passing
-quietly with an order left in the store.
+- Email alone is not enough — anyone could type the monitoring address into a real order.
+- Marker alone is not enough — it lives in a free-text customer note.
+
+An earlier revision accepted "email + matching billing name" when the marker was missing. That was
+removed: `Website Monitor` is trivially typed by hand, so it widened the set of cancellable orders
+for no real safety gain.
+
+On top of that: the order must be in `pending`/`failed`/`on-hold` (anything `processing` or
+`completed` is refused outright), must fall inside the cleanup window, is re-fetched and
+re-verified immediately before the write, and only its `status` field is written. A circuit
+breaker aborts the sweep if more than five orders match at once. **Every cancelled order id is
+logged.** 18 unit tests cover these rules and run on every commit.
+
+If cleanup cancels nothing after an order _was_ placed, the run fails loudly — but only then, so a
+failure earlier in the journey is never misreported as a cleanup failure.
 
 ### Monitor #3 — Visual Health
 
-Baseline screenshots of homepage, product page, cart and checkout, with two layers:
+Baselines for homepage, product, cart and checkout, with two layers:
 
 - **Structural assertions** name the controls that must exist (Place Order, Add to Cart, email
   field, cart line item, checkout button). These catch "the button disappeared" and survive a
@@ -274,93 +247,170 @@ Baseline screenshots of homepage, product page, cart and checkout, with two laye
 - **Pixel comparison** catches what no assertion anticipates: broken CSS, collapsed layouts,
   overlapping text.
 
-Dynamic content is **masked**, not absorbed by a loose threshold — order numbers, dates, totals and
-prices, stock and inventory text, promo banners, cookie and Klaviyo widgets, review counts, and
-iframes. A threshold generous enough to hide a changing total is also generous enough to hide a
-missing button, which is the whole thing this monitor exists to catch.
+Masked (not absorbed by a loose threshold): order numbers, transaction/session ids, timestamps,
+dates, countdowns, every price and total, stock and inventory text, rotating banners, carousels and
+marquees, dynamic notices and `aria-live` regions, cookie and Klaviyo widgets, review counts, and
+iframes.
 
-The hosted payment page is skipped by default: reaching it requires placing an order, which is
-Monitor #2's job. Set `VISUAL_HOSTED_PAYMENT=true` to opt in.
+The buy and Place Order buttons are masked too, because their labels embed a live price. Their
+existence is asserted structurally instead — structure catches "the button vanished", pixels catch
+"the layout broke", and neither has to tolerate a changing price to do its job.
 
 ### Merchant Center Health
 
-Per product URL, two independent tests:
+Two independent tests per product URL, so a structured-data gap can never mask a landing-page
+outage:
 
-- **Landing page ready** — HTTP 200, no redirect loop, no Hostinger/Cloudflare challenge, no CAPTCHA,
-  not blank, canonical URL pointing at itself, main image decoded, product purchasable, no 5xx, no
-  uncaught JS errors, and performance within budget.
-- **Structured data** — schema.org Product present (JSON-LD or microdata) with name, a positive
-  price, an in-stock availability, and an image; and the structured price must appear on the page.
+- **Landing page ready** — HTTP 200, no redirect loop, no Hostinger/Cloudflare challenge, no
+  CAPTCHA, not blank, canonical pointing at itself, main image decoded, product purchasable, no
+  5xx, no uncaught JS errors.
+- **Structured data** — see §6.
 
-These are separate tests so a structured-data gap can never mask an outage of the landing page.
+### Admin Health
 
-### Performance and logging
+Signs in to WordPress and opens Dashboard, WooCommerce, Products and Orders. The storefront can be
+perfectly healthy while the back office is broken — a plugin update takes out the Orders screen and
+nobody can ship, and no customer-facing monitor notices.
 
-Every navigation records **TTFB, LCP, load time and response time**, attached to the report as JSON
-and printed to stdout (which is where Checkly surfaces it). LCP is captured with a buffered
-`PerformanceObserver` installed before navigation — `getEntriesByType` does not return LCP entries.
+**Strictly read-only.** It never creates, edits, publishes, deletes or changes a setting, and
+`AdminPage` exposes no method that could. The one state change is ending its own session.
 
-TTFB and LCP gate a run; **load time only warns**. `loadEventEnd` waits for every subresource,
-including the store's analytics and ad beacons, so one hung third-party request would otherwise fail
-an otherwise-healthy run. Set `PERF_ENFORCE_LOAD_BUDGET=true` to make it an alert.
+Skips cleanly when `WP_ADMIN_USER`/`WP_ADMIN_PASSWORD` are unset.
 
-Every run attaches diagnostics: console errors, uncaught page errors, failed requests, 4xx/5xx
-responses, and the final URL. Traces are retained on failure, screenshots are captured on failure
-plus at key journey milestones.
+---
 
-Third-party noise (Google, Klaviyo, TikTok, Bing, fonts, and other analytics beacons) is recorded in
-the attached JSON but never fails a run. A console error is attributed to the hosts it _mentions_,
-not just where it was logged, so a CORS failure on a third-party font is not reported as a store
-fault.
+## 6. Structured data: what is missing, and does it matter?
 
-### Alerting
+**Finding: lavimd.store publishes no Product structured data of any kind.** Verified on five
+product pages, in the fully rendered DOM after JavaScript and GTM have run:
 
-- **Retry twice** per run, with a linear backoff, from a different region — which distinguishes a
-  real outage from a bad path out of one Checkly region.
-- **Alert after 3 consecutive failed runs**, so a page must fail nine consecutive attempts before
-  anyone is paged.
-- **Recovery notifications enabled** (`sendRecovery: true`), so an incident closes itself.
+| Encoding                                                   | Present?                                   |
+| ---------------------------------------------------------- | ------------------------------------------ |
+| JSON-LD (`application/ld+json`)                            | **0 blocks** — none at all, of any `@type` |
+| Microdata (`itemtype=schema.org/Product`)                  | **None**                                   |
+| RDFa (`typeof`)                                            | **None**                                   |
+| Open Graph `product:price:amount` / `product:availability` | **None**                                   |
+| Open Graph `og:type` / `og:title`                          | **None**                                   |
+
+No SEO plugin is active (Yoast, Rank Math and AIOSEO are all absent), and no Google Listings & Ads
+or product-feed plugin was detected.
+
+**Why it is missing:** WooCommerce 10.9.4 core _does_ emit Product JSON-LD on single-product pages
+by default, via `WC_Structured_Data` hooked into the standard product template. This store renders
+its product pages through a fully custom Elementor template with a bespoke buy box, which does not
+call those hooks — so core's structured data is never generated.
+
+**Is Merchant Center currently affected?** It depends on how the product feed is supplied, which is
+not visible from outside the store:
+
+- If products are submitted via a **feed or the Content API**, the feed is the primary source and
+  items will generally still be listed. But Google's _automatic item updates_ and price/availability
+  verification crawl the landing page, so mismatches surface as "Mismatched value (price)" or
+  "Availability mismatch" warnings, and the protections that rely on markup do not work.
+- If products rely on **website crawling** — no feed plugin was detected, which makes this worth
+  checking — then price and availability cannot be read at all, and disapprovals are likely.
+
+Either way this also forfeits rich results in Search and free-listing enhancements.
+
+**How the check behaves.** It distinguishes three states, because collapsing them produces false
+failures:
+
+1. Markup present and valid → pass.
+2. Markup present but **broken** — unparseable JSON-LD, missing required fields, or a price that
+   disagrees with the page → **always fails**, regardless of `MC_SCHEMA_REQUIRED`. That is a
+   regression.
+3. **No markup at all** → fails only when `MC_SCHEMA_REQUIRED=true`. Default is `false`, because on
+   this store that is the documented steady state rather than a regression, and a monitor that is
+   red every six hours for an unchanged condition is one people learn to ignore. It is still
+   annotated on the run and printed as `KNOWN ISSUE` in every log.
+
+Set `MC_SCHEMA_REQUIRED=true` the moment markup is added, and the check will defend it.
+
+---
+
+## 7. Performance and alerting
+
+### Metrics
+
+Every navigation records **TTFB, LCP, total load time and response time**, printed to stdout (where
+Checkly surfaces it) and attached as JSON. LCP is captured with a buffered `PerformanceObserver`
+installed before navigation — `getEntriesByType` does not return LCP entries.
+
+TTFB has two budgets. Cart, checkout and wp-admin are excluded from page caching by WooCommerce and
+legitimately run ~1.2–1.6s against ~70ms for the cached catalogue; one shared budget would either
+alert on ordinary cart variance or be too loose to notice the homepage degrading.
+
+### Budgets warn; they do not page
+
+**A budget breach does not fail a monitor unless you set `PERF_ENFORCE_BUDGETS=true`.** A single
+navigation timing cannot distinguish a slow store from a busy runner: measured TTFB on this project
+swung from 70ms to over 1500ms purely from CPU contention between back-to-back browser sessions,
+while the origin measured a steady ~220ms throughout. Failing the checkout monitor on that noise
+pages somebody about a checkout that is not broken, and buries a genuine cart outage under
+performance alerts.
+
+Load time is excluded from budget checks entirely by default: `loadEventEnd` waits on every
+subresource including the store's analytics and ad beacons, so one hung third-party request
+breaches any budget while the store is perfectly healthy.
+
+### What an alert contains
+
+Every failure emits a structured block to stdout — which is what lands in the Checkly alert — and
+the same data as `alert.json`:
+
+- Failed monitor and **failed step** (by name)
+- Product tested, and its URL
+- Device (desktop / mobile)
+- Final URL
+- Timestamp and duration
+- The error message
+- Console errors, failed network requests, HTTP errors
+- Full performance metrics
+- The complete step timeline with per-step durations
+- The list of attached artifacts — screenshot, Playwright trace, diagnostics JSON
+
+Third-party noise (Google, Klaviyo, TikTok, Bing, fonts) is recorded but never fails a run. A
+console error is attributed to the hosts it _mentions_, not just where it was logged, so a CORS
+failure on a third-party font is not reported as a store fault.
+
+### Alert policy
+
+- **Retry twice** per run, linear backoff, from a different region.
+- **Alert after 3 consecutive failed runs** — nine consecutive failed attempts before anyone is paged.
+- **Recovery notifications enabled**, so an incident closes itself.
 - **SSL expiry warnings** 30 days out.
 
 ---
 
-## 6. Manual steps still required
+## 8. Manual steps still required
 
-These need credentials or decisions that only you can supply.
+1. **Set `EXPECTED_PAYMENT_DOMAIN`.** Place one manual order and copy the hostname of the payment
+   page. Deliberately not defaulted: a wrong value would let the monitor accept a redirect to the
+   wrong host.
 
-1. **Set `EXPECTED_PAYMENT_DOMAIN`.** Monitor #2 cannot be validated without it, and it is
-   deliberately not defaulted — a wrong value would let the monitor accept a redirect to the wrong
-   host. Place one manual order, copy the hostname from the address bar of the payment page, and put
-   it in `.env` and the Checkly/GitHub environments.
+2. **Create a WooCommerce REST API key** (Read/Write). Monitor #2 refuses to run without it.
 
-2. **Create a WooCommerce REST API key.** WooCommerce → Settings → Advanced → REST API → Add key,
-   permission **Read/Write**. Put the consumer key and secret into `.env`, the GitHub secrets, and
-   the Checkly environment. Without them Monitor #2 refuses to run.
-
-3. **Decide on the monitoring inbox.** `TEST_EMAIL` should be a real address you control (order
-   confirmation and cancellation emails will go there). It must not be an address a real customer
-   might use — cleanup keys off it.
-
-4. **Run Monitor #2 once by hand and review the result.** It is the only monitor never executed
-   against production during this build, precisely because it creates a real order. Run
-   `npm run test:handoff` and confirm the order appears and is then cancelled. The hosted payment
-   page assertions (heading, merchant name, PayPal and card buttons) were written from your
-   description of that page, not from its DOM — expect to adjust selectors in
+3. **Run `npm run test:handoff` once and review it.** It is the only monitor never executed against
+   production during this build, because it creates a real order and without API credentials it
+   would strand one in the store. Everything up to and including "Place Order is enabled" is
+   verified — Monitor #2 reuses that journey verbatim — but the hosted-page assertions were written
+   from your description of that page, not its DOM. Expect to adjust
    `helpers/pages/hosted-payment-page.ts` after the first real run.
 
-5. **Add schema.org Product structured data.** _Both monitored product pages currently publish
-   none_ — no JSON-LD and no microdata anywhere on the site. Google Merchant Center reads price and
-   availability from it; without it, products are matched by crawling and are much more likely to be
-   disapproved. A Yoast/RankMath SEO plugin, or WooCommerce's own structured data, will emit it.
-   Until then, `MC_SCHEMA_REQUIRED=false` defers the check (the landing-page tests stay green either
-   way).
+4. **Allowlist the monitor for `wp-login.php`, or leave Admin Health off.** The login is currently
+   protected by a math CAPTCHA ("Please solve this math problem to prove that you are not a bot").
+   The monitor detects this and reports it with the remediation; it will **not** attempt to solve
+   it. To enable Admin Health, allowlist Checkly's published runner IP ranges in the security
+   plugin, or exempt the monitoring account from the login challenge. Until then leave
+   `WP_ADMIN_USER` unset and the monitor skips cleanly.
 
-6. **Generate Linux visual baselines.** Run the **Monitors** workflow with
-   `update_visual_baselines` checked, once, before relying on Monitor #3 in Checkly.
+5. **Add schema.org Product structured data** — see §6 for exactly what is missing and why.
 
-7. **Configure Checkly and GitHub.** `npx checkly login`, then add the secrets and variables listed
-   in section 4. Set `ALERT_EMAIL` before deploying, or no alert channel is created.
+6. **Generate Linux visual baselines**: run the Monitors workflow with `update_visual_baselines`
+   checked, once, before relying on Monitor #3 in Checkly.
+
+7. **Configure Checkly and GitHub** with the secrets and variables in §4. Set `ALERT_EMAIL` before
+   deploying or no alert channel is created.
 
 8. **Consider excluding monitor traffic from analytics.** The monitors identify themselves with a
-   `LaviMD-Monitor/1.0` suffix in the User-Agent; add a filter in GA4 and Klaviyo so synthetic runs
-   do not skew store metrics.
+   `LaviMD-Monitor/1.0` suffix in the User-Agent; add a filter in GA4 and Klaviyo.

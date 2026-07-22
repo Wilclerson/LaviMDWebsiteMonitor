@@ -48,9 +48,11 @@ export async function dismissOverlays(page: Page, timeoutMs = 1500): Promise<Dis
       .click({ timeout: timeoutMs, noWaitAfter: true })
       .then(() => true)
       .catch(() => false);
+
     if (clicked) {
       dismissed.push(name);
-      await page.waitForTimeout(400);
+      /* Wait for the thing to actually go away rather than guessing at a delay. */
+      await control.waitFor({ state: 'hidden', timeout: timeoutMs }).catch(() => undefined);
     }
   }
 
@@ -79,6 +81,11 @@ export async function dismissOverlaysPersistently(
     const stillBlocking = await blocking.isVisible().catch(() => false);
     if (!stillBlocking) break;
 
+    /*
+     * A backoff between attempts, not a guess at load time: Klaviyo injects its
+     * modal on a timer, so the only way to clear it is to keep looking until it
+     * has appeared and been closed.
+     */
     await page.waitForTimeout(1200);
   }
 

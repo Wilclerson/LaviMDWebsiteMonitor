@@ -56,7 +56,10 @@ function checkEnvironment(): Array<{ key: string; value: string; locked?: boolea
   const passthrough: Array<{ key: string; locked?: boolean }> = [
     { key: 'BASE_URL' },
     { key: 'PRODUCT_URL' },
+    { key: 'PRODUCT_URLS' },
     { key: 'EXPECTED_PAYMENT_DOMAIN' },
+    { key: 'WP_ADMIN_USER', locked: true },
+    { key: 'WP_ADMIN_PASSWORD', locked: true },
     { key: 'TEST_EMAIL' },
     { key: 'TEST_PHONE' },
     { key: 'TEST_ADDRESS' },
@@ -128,12 +131,24 @@ export default defineConfig({
     include: ['./helpers/**', './tests/**'],
 
     playwrightChecks: [
+      /*
+       * Desktop and mobile run as separate checks rather than one check with
+       * two projects, so an alert names the device that broke and a
+       * mobile-only regression cannot be hidden by a passing desktop run.
+       */
       {
-        logicalId: 'checkout-health',
-        name: 'Monitor #1 — Checkout Health',
-        pwProjects: 'checkout-health',
+        logicalId: 'checkout-health-desktop',
+        name: 'Monitor #1 — Checkout Health (desktop)',
+        pwProjects: 'checkout-health-desktop',
         frequency: Frequency.EVERY_30M,
-        tags: ['lavimd', 'checkout', 'critical'],
+        tags: ['lavimd', 'checkout', 'critical', 'desktop'],
+      },
+      {
+        logicalId: 'checkout-health-mobile',
+        name: 'Monitor #1 — Checkout Health (mobile)',
+        pwProjects: 'checkout-health-mobile',
+        frequency: Frequency.EVERY_30M,
+        tags: ['lavimd', 'checkout', 'critical', 'mobile'],
       },
       {
         logicalId: 'payment-handoff',
@@ -161,6 +176,19 @@ export default defineConfig({
         pwProjects: 'merchant-center',
         frequency: Frequency.EVERY_6H,
         tags: ['lavimd', 'merchant-center', 'seo'],
+      },
+      {
+        logicalId: 'admin-health',
+        name: 'Admin Health',
+        pwProjects: 'admin-health',
+        /*
+         * Once a day. The back office only needs to work during working hours,
+         * and a 24-hour cadence means the check lands each morning — before
+         * anyone tries to ship the day's orders and discovers the hard way
+         * that a plugin update broke the Orders screen overnight.
+         */
+        frequency: Frequency.EVERY_24H,
+        tags: ['lavimd', 'admin', 'back-office'],
       },
     ],
   },

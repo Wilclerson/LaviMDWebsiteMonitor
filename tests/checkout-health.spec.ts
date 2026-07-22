@@ -1,32 +1,35 @@
 import { config } from '../helpers/env';
-import { captureScreenshot, expect, test } from '../helpers/fixtures';
+import { expect, test } from '../helpers/fixtures';
+import { walkToReadyCheckout } from '../helpers/journeys/checkout-journey';
+import { monitorStep } from '../helpers/monitor-context';
+import { dismissOverlaysPersistently } from '../helpers/overlays';
 import { assertPageIsHealthy } from '../helpers/page-health';
 import { assertWithinBudget, navigateAndMeasure, recordMetrics } from '../helpers/performance';
-import { dismissOverlaysPersistently } from '../helpers/overlays';
-import type { SelectedVariation } from '../helpers/pages/product-page';
 
 /**
- * MONITOR #1 — Checkout Health (every 30 minutes)
+ * MONITOR #1 — Checkout Health (every 30 minutes, desktop and mobile)
  *
- * Walks a shopper all the way from the homepage to a fully populated checkout
- * and stops one click short of paying.
+ * Walks a shopper from the homepage to a fully populated checkout and stops one
+ * click short of paying.
  *
  * This monitor MUST NOT create an order. Place Order is asserted to be *ready*
  * — visible, enabled, not aria-disabled — and is never clicked. Order creation
  * lives exclusively in Monitor #2.
+ *
+ * Each run buys a randomly chosen product from `PRODUCT_URLS`, so over a day
+ * every product in the pool gets exercised. Each run also executes on both a
+ * desktop and a mobile viewport, because most of this store's traffic is mobile
+ * and the buy box is a custom responsive component — a mobile-only breakage is
+ * a completely plausible way to lose every sale while a desktop-only monitor
+ * stays green.
  */
 test.describe('Monitor #1 — Checkout Health', () => {
   test('a shopper can reach a ready-to-submit checkout without creating an order', async ({
     page,
     diagnostics,
-    productPage,
-    cartPage,
-    checkoutPage,
+    monitor,
   }, testInfo) => {
-    /* ---------------------------------------------------------------- *
-     * 1. Homepage
-     * ---------------------------------------------------------------- */
-    const home = await test.step('Homepage loads cleanly', async () => {
+    await monitorStep(monitor, 'Homepage loads cleanly', async () => {
       const { response, metrics } = await navigateAndMeasure(page, config.urls.home);
 
       expect(response, 'Homepage returned no response').not.toBeNull();
@@ -35,150 +38,52 @@ test.describe('Monitor #1 — Checkout Health', () => {
       await dismissOverlaysPersistently(page);
       await assertPageIsHealthy(page, diagnostics);
 
+      monitor.recordMetrics('homepage', metrics);
       await recordMetrics(testInfo, 'homepage', metrics);
       assertWithinBudget('homepage', metrics);
-      return metrics;
-    });
-    expect(home.status).toBe(200);
-
-    /* ---------------------------------------------------------------- *
-     * 2. Product page
-     * ---------------------------------------------------------------- */
-    const productName = await test.step('Product page renders a buyable product', async () => {
-      const { metrics, status } = await productPage.goto(config.productUrl);
-      expect(status, `Product page status for ${config.productUrl}`).toBe(200);
-
-      await productPage.assertCoreContent();
-      await productPage.assertVariationSelectorPresent();
-      await productPage.assertInStock();
-      await productPage.assertAddToCartVisible();
-
-      await recordMetrics(testInfo, 'product', metrics);
-      assertWithinBudget('product', metrics);
-
-      await assertPageIsHealthy(page, diagnostics);
-      return productPage.productName();
     });
 
-    /* ---------------------------------------------------------------- *
-     * 3. Variation + Add to Cart
-     * ---------------------------------------------------------------- */
-    const variation: SelectedVariation =
-      await test.step('First available variation can be selected and added to cart', async () => {
-        const selected = await productPage.selectFirstAvailableVariation();
+    /* Product → cart → checkout, stopping with Place Order enabled. */
+    const journey = await walkToReadyCheckout(page, diagnostics, testInfo, monitor);
 
-        expect(selected.priceText, 'Selected variation shows no price').toMatch(/\$\s?\d/);
-        expect(selected.price, 'Could not read a numeric price for the selection').not.toBeNull();
+    await monitorStep(monitor, 'Report performance metrics', async () => {
+      const violations = Object.entries(monitor.metrics).flatMap(([label, metrics]) =>
+        assertWithinBudget(label, metrics),
+      );
 
-        // eslint-disable-next-line no-console -- surfaces in Checkly run logs
-        console.log(
-          `[monitor] selected variation via ${selected.strategy}: "${selected.label.slice(0, 80)}" ` +
-            `(token "${selected.variationToken}") at ${selected.priceText}`,
-        );
+      /*
+       * Metrics are reported as one block so the run log ends with something an
+       * operator can scan or graph, rather than lines scattered through the
+       * journey. Budget breaches warn rather than fail — see
+       * `assertWithinBudget` for why a single sample cannot be trusted to
+       * distinguish a slow store from a busy runner.
+       */
+      // eslint-disable-next-line no-console -- this is the monitor's metric output
+      console.log(
+        `[monitor] PERFORMANCE (${monitor.device})\n  ${monitor.performanceSummary()}` +
+          (violations.length > 0 ? `\n  budget warnings: ${violations.length}` : ''),
+      );
 
-        const { payload } = await productPage.addToCart();
-        // eslint-disable-next-line no-console -- surfaces in Checkly run logs
-        console.log(`[monitor] add_to_cart payload: ${payload}`);
-
-        await captureScreenshot(page, testInfo, 'after-add-to-cart');
-        await assertPageIsHealthy(page, diagnostics);
-        return selected;
-      });
-
-    /* ---------------------------------------------------------------- *
-     * 4. Cart
-     * ---------------------------------------------------------------- */
-    const cart =
-      await test.step('Cart holds the correct product, variation and quantity', async () => {
-        /* The slide-out drawer is a UI nicety; the cart page is the source of truth. */
-        const drawerShowedProduct = await cartPage.drawerShows(productName);
-        // eslint-disable-next-line no-console -- surfaces in Checkly run logs
-        console.log(`[monitor] slide-out cart drawer showed the product: ${drawerShowedProduct}`);
-
-        const { metrics, status } = await cartPage.gotoCart();
-        expect(status, 'Cart page status').toBe(200);
-
-        const contents = await cartPage.assertContains({
-          productName,
-          variationToken: variation.variationToken,
-          expectedQuantity: 1,
-          expectedUnitPrice: variation.price,
+      if (violations.length > 0) {
+        testInfo.annotations.push({
+          type: 'performance-budget',
+          description: violations
+            .map((v) => `${v.label} ${v.metric} ${v.actualMs}ms > ${v.budgetMs}ms`)
+            .join('; '),
         });
-
-        await recordMetrics(testInfo, 'cart', metrics);
-        await captureScreenshot(page, testInfo, 'cart');
-        await assertPageIsHealthy(page, diagnostics);
-        return contents;
-      });
-
-    /* ---------------------------------------------------------------- *
-     * 5. Checkout — fields, shipping, payment
-     * ---------------------------------------------------------------- */
-    await test.step('Checkout renders every field a shopper needs', async () => {
-      await cartPage.proceedToCheckout();
-      await checkoutPage.waitUntilReady();
-
-      expect(page.url(), 'Checkout URL').toMatch(/checkout/i);
-
-      await checkoutPage.assertBillingFieldsPresent();
-      await checkoutPage.assertShippingFieldsPresent();
-      await assertPageIsHealthy(page, diagnostics, {
-        /* The coupon prompt is a permanent, expected part of this checkout. */
-        allowedNotices: [/have a coupon/i],
-      });
-    });
-
-    await test.step('Checkout accepts the synthetic customer', async () => {
-      await checkoutPage.fillCustomer();
-      await checkoutPage.assertSeparateBillingAddressWorks();
-      await captureScreenshot(page, testInfo, 'checkout-filled');
-    });
-
-    await test.step('Shipping methods and prices are offered', async () => {
-      const methods = await checkoutPage.assertShippingMethodsAvailable();
-      // eslint-disable-next-line no-console -- surfaces in Checkly run logs
-      console.log(`[monitor] shipping methods: ${JSON.stringify(methods)}`);
-    });
-
-    await test.step('Payment section is ready', async () => {
-      const methods = await checkoutPage.assertPaymentSectionReady();
-      // eslint-disable-next-line no-console -- surfaces in Checkly run logs
-      console.log(`[monitor] payment methods: ${JSON.stringify(methods)}`);
-    });
-
-    const summary = await test.step('Order summary matches the cart', async () => {
-      const orderSummary = await checkoutPage.assertOrderSummary(productName);
-
-      if (cart.subtotal !== null && orderSummary.subtotal !== null) {
-        expect(
-          orderSummary.subtotal,
-          `Checkout subtotal ($${orderSummary.subtotal}) does not match the cart ($${cart.subtotal})`,
-        ).toBeCloseTo(cart.subtotal, 2);
       }
-      return orderSummary;
     });
 
-    /* ---------------------------------------------------------------- *
-     * 6. Place Order is ready — and deliberately NOT clicked
-     * ---------------------------------------------------------------- */
-    await test.step('Place Order is enabled but is never clicked', async () => {
-      await checkoutPage.assertPlaceOrderEnabled();
-
+    await monitorStep(monitor, 'Place Order was never clicked', async () => {
       // eslint-disable-next-line no-console -- surfaces in Checkly run logs
       console.log(
-        `[monitor] checkout is ready to submit — total $${summary.total}, ` +
-          `shipping "${summary.shipping}". Place Order intentionally NOT clicked.`,
+        `[monitor] checkout ready to submit — product "${journey.productName}", ` +
+          `total $${journey.summary.total}, shipping "${journey.summary.shipping}". ` +
+          'Place Order intentionally NOT clicked; no order was created.',
       );
-    });
 
-    /* ---------------------------------------------------------------- *
-     * 7. Final clean bill of health across the whole journey
-     * ---------------------------------------------------------------- */
-    await test.step('No errors accumulated across the journey', async () => {
-      await assertPageIsHealthy(page, diagnostics, {
-        allowedNotices: [/have a coupon/i],
-      });
-      await captureScreenshot(page, testInfo, 'checkout-ready');
+      /* Proof, not just intent: we are still on the checkout page. */
+      expect(page.url(), 'Monitor #1 must still be on the checkout page').toMatch(/checkout/i);
     });
   });
 });

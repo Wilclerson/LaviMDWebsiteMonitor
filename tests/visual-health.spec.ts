@@ -1,5 +1,6 @@
 import { config } from '../helpers/env';
 import { expect, test } from '../helpers/fixtures';
+import { monitorStep } from '../helpers/monitor-context';
 import { dismissOverlaysPersistently } from '../helpers/overlays';
 import { navigateAndMeasure, recordMetrics } from '../helpers/performance';
 import { CartPage } from '../helpers/pages/cart-page';
@@ -80,7 +81,7 @@ test.describe('Monitor #3 — Visual Health', () => {
     expect(diagnostics.serverErrors(), 'Product page 5xx responses').toEqual([]);
   });
 
-  test('cart and checkout look and behave as expected', async ({ page }, testInfo) => {
+  test('cart and checkout look and behave as expected', async ({ page, monitor }, testInfo) => {
     const productPage = new ProductPage(page);
     const cartPage = new CartPage(page);
     const checkoutPage = new CheckoutPage(page);
@@ -90,7 +91,7 @@ test.describe('Monitor #3 — Visual Health', () => {
     await productPage.selectFirstAvailableVariation();
     await productPage.addToCart();
 
-    await test.step('Cart', async () => {
+    await monitorStep(monitor, 'Cart', async () => {
       const { metrics } = await cartPage.gotoCart();
       await stabiliseForScreenshot(page);
       await recordMetrics(testInfo, 'visual-cart', metrics);
@@ -103,7 +104,7 @@ test.describe('Monitor #3 — Visual Health', () => {
       });
     });
 
-    await test.step('Checkout', async () => {
+    await monitorStep(monitor, 'Checkout', async () => {
       await cartPage.proceedToCheckout();
       await checkoutPage.waitUntilReady();
 

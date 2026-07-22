@@ -1,52 +1,102 @@
 import type { Locator, Page } from '@playwright/test';
 
 /**
- * Regions whose contents legitimately change between runs and must be masked
- * out of every screenshot comparison.
+ * Regions whose contents legitimately change between runs, masked out of every
+ * screenshot comparison.
  *
- * Masking is preferred over a loose pixel threshold: a threshold big enough to
- * absorb a changing order number is also big enough to hide a missing button,
- * which is exactly what this monitor exists to catch.
+ * Masking beats a loose pixel threshold: a threshold big enough to absorb a
+ * changing order total is also big enough to hide a missing button.
+ *
+ * Note that the buy and Place Order buttons are masked too, because their
+ * labels embed a live price ("Add to Cart — $249.99", "PLACE ORDER $249.99").
+ * Their *pixels* are therefore not compared — but their existence is asserted
+ * explicitly by {@link productStructure} and {@link checkoutStructure}. That
+ * split is deliberate: structure catches "the button vanished", pixels catch
+ * "the layout broke", and neither check has to tolerate a changing price to do
+ * its job.
  */
 const DYNAMIC_REGION_SELECTORS = [
-  /* Order numbers, dates and totals */
+  /* --- Order numbers and identifiers ------------------------------------- */
   '.order-number',
   '[class*="order-number"]',
+  '[class*="order_number"]',
+  '.woocommerce-order-overview__order',
+  '.woocommerce-order-overview__date',
+  '[class*="transaction-id"]',
+  '[class*="session-id"]',
+  /* Cart/line keys change on every add-to-cart. */
+  '[class*="moderncart-cart-item-"]',
+
+  /* --- Timestamps and dates ---------------------------------------------- */
+  'time',
+  '[datetime]',
+  '[class*="timestamp"]',
+  '[class*="countdown"]',
+  '[class*="timer"]',
+  '[id*="countdown"]',
+  '.wc-block-components-order-summary__button-text',
+
+  /* --- Totals, prices and money ------------------------------------------ */
   '.wc-block-components-totals-item__value',
   '.wc-block-components-totals-footer-item',
+  '.wc-block-components-totals-item',
+  '.wc-block-components-product-price',
+  '.wc-block-cart-item__total',
   '.woocommerce-Price-amount',
+  '.order-total',
+  '.cart-subtotal',
+  '.wfacp-order-summary',
+  '.moderncart-price',
+  '.moderncart-slide-out-footer',
   '.lmd-total',
   '.lmd-perunit',
   '.lmd-save',
-  '.moderncart-price',
-  '.wc-block-components-product-price',
-  'time',
-  '[datetime]',
+  '.lmd-priceblock',
+  '#lmdCta',
+  '#place_order',
 
-  /* Stock and inventory messaging */
+  /* --- Stock and inventory messaging -------------------------------------- */
   '.stock',
   '.woocommerce-variation-availability',
   '[class*="inventory"]',
   '[class*="stock-status"]',
+  '[class*="low-stock"]',
 
-  /* Rotating promo banners and announcement bars */
+  /* --- Rotating banners and announcements --------------------------------- */
   '.lmd-announce',
+  '.lmd-upsell',
   '[class*="announcement"]',
   '[class*="promo-bar"]',
+  '[class*="marquee"]',
+  '[class*="ticker"]',
+  '[class*="carousel"]',
+  '[class*="slick-"]',
+  '[class*="swiper"]',
   '.elementor-widget-lottie',
 
-  /* Marketing overlays and cookie/consent widgets */
+  /* --- Dynamic notices ---------------------------------------------------- */
+  '.woocommerce-message',
+  '.woocommerce-info',
+  '.woocommerce-error',
+  '.wc-block-components-notice-banner',
+  '.wfacp_inline_error',
+  '[role="alert"]',
+  '[role="status"]',
+  '[aria-live]',
+
+  /* --- Marketing overlays and consent widgets ----------------------------- */
   '.klaviyo-form',
   '[data-kl-scroll-locking-modal]',
   '#cookie-notice',
   '[class*="cookie"]',
 
-  /* Review counts and social proof, which drift constantly */
+  /* --- Social proof, which drifts constantly ------------------------------ */
   '.woocommerce-review-link',
   '[class*="rating"]',
   '[class*="review-count"]',
+  '[class*="star-rating"]',
 
-  /* Third-party chat/session widgets */
+  /* --- Third-party embeds we do not control -------------------------------- */
   'iframe',
 ];
 

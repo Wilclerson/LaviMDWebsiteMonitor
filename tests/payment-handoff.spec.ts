@@ -1,6 +1,7 @@
 import { config, hasWooCommerceCredentials, requirePaymentDomain } from '../helpers/env';
 import { captureScreenshot, expect, test } from '../helpers/fixtures';
 import { walkToReadyCheckout } from '../helpers/journeys/checkout-journey';
+import { monitorStep } from '../helpers/monitor-context';
 import { HostedPaymentPage } from '../helpers/pages/hosted-payment-page';
 import { defaultIdentity, WooCommerceClient, type WooOrder } from '../helpers/woocommerce';
 
@@ -47,6 +48,21 @@ test.describe('Monitor #2 — Hosted Payment Handoff', () => {
    * Cleanup lives in afterEach, not at the end of the test body, so an order is
    * still cancelled when the hosted payment page fails its assertions.
    */
+  /**
+   * Whether this run actually submitted an order.
+   *
+   * Without it, a run that failed *before* Place Order would find nothing to
+   * cancel and then fail a second time claiming cleanup did not work — burying
+   * the real failure under a misleading one. Cleanup still *sweeps*
+   * unconditionally (an earlier crashed run may have stranded something); this
+   * flag only governs whether finding nothing is an error.
+   */
+  let orderWasPlaced = false;
+
+  test.beforeEach(() => {
+    orderWasPlaced = false;
+  });
+
   test.afterEach(async () => {
     if (config.woocommerce.skipCleanup) {
       // eslint-disable-next-line no-console -- surfaces in Checkly run logs
@@ -73,13 +89,19 @@ test.describe('Monitor #2 — Hosted Payment Handoff', () => {
 
       /*
        * A monitoring order that could not be cancelled is an operational
-       * problem — it must be loud, not swallowed by a passing test.
+       * problem — it must be loud, not swallowed by a passing test. But only
+       * when an order was actually placed: otherwise a failure earlier in the
+       * journey would be reported as a cleanup failure.
        */
-      expect(
-        cancelled.length,
-        'Monitor #2 placed an order but cleanup cancelled nothing. ' +
-          'Check the WooCommerce order list for a "Website Monitor" order and cancel it manually.',
-      ).toBeGreaterThan(0);
+      if (orderWasPlaced) {
+        expect(
+          cancelled.length,
+          `Monitor #2 submitted an order but cleanup cancelled nothing. Look for a recent ` +
+            `pending order billed to ${config.customer.email} whose customer note contains ` +
+            `"${config.monitoringMarker}", and cancel it by hand. ` +
+            `Skipped candidates this run: ${skipped.length}.`,
+        ).toBeGreaterThan(0);
+      }
     } finally {
       await client.dispose();
     }
@@ -88,17 +110,17 @@ test.describe('Monitor #2 — Hosted Payment Handoff', () => {
   test('Place Order hands off to the hosted payment page with an intact order', async ({
     page,
     diagnostics,
+    monitor,
   }, testInfo) => {
     /* ---------------------------------------------------------------- *
      * 1. Same shopper journey as Monitor #1
      * ---------------------------------------------------------------- */
-    const journey = await test.step('Reach a ready-to-submit checkout', async () =>
-      walkToReadyCheckout(page, diagnostics, testInfo));
+    const journey = await walkToReadyCheckout(page, diagnostics, testInfo, monitor);
 
     /* ---------------------------------------------------------------- *
      * 2. Mark the order, then submit it
      * ---------------------------------------------------------------- */
-    await test.step('Stamp the monitoring marker and place the order', async () => {
+    await monitorStep(monitor, 'Stamp the monitoring marker and place the order', async () => {
       const stamped = await journey.checkoutPage.stampMonitoringMarker();
       expect(
         stamped,
@@ -112,28 +134,34 @@ test.describe('Monitor #2 — Hosted Payment Handoff', () => {
           `${config.customer.email}; it will be cancelled automatically.`,
       );
 
+      /* Set before the click: if submission half-succeeds, cleanup must still run. */
+      orderWasPlaced = true;
       await journey.checkoutPage.placeOrder();
     });
 
     /* ---------------------------------------------------------------- *
      * 3. Follow the redirect to the hosted payment page
      * ---------------------------------------------------------------- */
-    const handoff = await test.step('Redirect reaches the hosted payment page', async () => {
-      const result = await HostedPaymentPage.waitForHandoff(page, expectedDomain);
+    const handoff = await monitorStep(
+      monitor,
+      'Redirect reaches the hosted payment page',
+      async () => {
+        const result = await HostedPaymentPage.waitForHandoff(page, expectedDomain);
 
-      // eslint-disable-next-line no-console -- surfaces in Checkly run logs
-      console.log(
-        `[monitor] handoff completed in ${result.elapsedMs}ms via ` +
-          `${result.redirectChain.join(' → ')}`,
-      );
+        // eslint-disable-next-line no-console -- surfaces in Checkly run logs
+        console.log(
+          `[monitor] handoff completed in ${result.elapsedMs}ms via ` +
+            `${result.redirectChain.join(' → ')}`,
+        );
 
-      HostedPaymentPage.assertHandoffIsSound(result, expectedDomain);
-      await testInfo.attach('handoff.json', {
-        body: JSON.stringify(result, null, 2),
-        contentType: 'application/json',
-      });
-      return result;
-    });
+        HostedPaymentPage.assertHandoffIsSound(result, expectedDomain);
+        await testInfo.attach('handoff.json', {
+          body: JSON.stringify(result, null, 2),
+          contentType: 'application/json',
+        });
+        return result;
+      },
+    );
     expect(handoff.hostname).toContain(expectedDomain);
 
     const hostedPage = new HostedPaymentPage(page);
@@ -141,26 +169,30 @@ test.describe('Monitor #2 — Hosted Payment Handoff', () => {
     /* ---------------------------------------------------------------- *
      * 4. The hosted page is a working payment page
      * ---------------------------------------------------------------- */
-    await test.step('Hosted payment page rendered a real payment page', async () => {
+    await monitorStep(monitor, 'Hosted payment page rendered a real payment page', async () => {
       await hostedPage.assertNotStuckLoading();
       await hostedPage.assertRenderedCleanly();
       await captureScreenshot(page, testInfo, 'hosted-payment-page');
     });
 
-    await test.step('Hosted payment page identifies the order and the merchant', async () => {
-      await hostedPage.assertHeading();
-      await hostedPage.assertMerchant('Lavi MD');
-      await hostedPage.assertOrderSummary({
-        productName: journey.productName,
-        quantity: 1,
-        total: journey.summary.total,
-      });
-    });
+    await monitorStep(
+      monitor,
+      'Hosted payment page identifies the order and the merchant',
+      async () => {
+        await hostedPage.assertHeading();
+        await hostedPage.assertMerchant('Lavi MD');
+        await hostedPage.assertOrderSummary({
+          productName: journey.productName,
+          quantity: 1,
+          total: journey.summary.total,
+        });
+      },
+    );
 
     /* ---------------------------------------------------------------- *
      * 5. Both payment options are offered — and neither is clicked
      * ---------------------------------------------------------------- */
-    await test.step('PayPal and card payment options are offered', async () => {
+    await monitorStep(monitor, 'PayPal and card payment options are offered', async () => {
       const options = await hostedPage.assertPaymentOptionsPresent();
 
       // eslint-disable-next-line no-console -- surfaces in Checkly run logs

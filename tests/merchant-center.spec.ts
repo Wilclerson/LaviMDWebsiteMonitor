@@ -1,5 +1,6 @@
 import { config } from '../helpers/env';
 import { expect, test } from '../helpers/fixtures';
+import { monitorStep } from '../helpers/monitor-context';
 import { dismissOverlaysPersistently } from '../helpers/overlays';
 import {
   assertNoRedirectLoop,
@@ -9,7 +10,7 @@ import {
 import { assertWithinBudget, navigateAndMeasure, recordMetrics } from '../helpers/performance';
 import { ProductPage } from '../helpers/pages/product-page';
 import {
-  extractProductStructuredData,
+  auditStructuredData,
   isAvailableForPurchase,
   readCanonicalUrl,
   readMainImage,
@@ -32,7 +33,9 @@ test.describe('Merchant Center Health', () => {
     test(`landing page is Merchant-Center-ready: ${label}`, async ({
       page,
       diagnostics,
+      monitor,
     }, testInfo) => {
+      monitor.productUnderTest = productUrl;
       /* ------------------------------------------------------------ *
        * Reachability
        * ------------------------------------------------------------ */
@@ -61,7 +64,7 @@ test.describe('Merchant Center Health', () => {
       /* ------------------------------------------------------------ *
        * Canonical URL
        * ------------------------------------------------------------ */
-      await test.step('Canonical URL points at this page', async () => {
+      await monitorStep(monitor, 'Canonical URL points at this page', async () => {
         const canonical = await readCanonicalUrl(page);
         expect(canonical, `${productUrl} declares no canonical URL`).not.toBeNull();
 
@@ -82,7 +85,7 @@ test.describe('Merchant Center Health', () => {
       /* ------------------------------------------------------------ *
        * Main image
        * ------------------------------------------------------------ */
-      await test.step('Main product image loads', async () => {
+      await monitorStep(monitor, 'Main product image loads', async () => {
         const image = await readMainImage(page);
         expect(image, `${productUrl} has no main product image`).not.toBeNull();
         expect(image?.loaded, `Main product image failed to load: ${image?.src}`).toBe(true);
@@ -91,7 +94,7 @@ test.describe('Merchant Center Health', () => {
       /* ------------------------------------------------------------ *
        * Purchasable
        * ------------------------------------------------------------ */
-      await test.step('Product is purchasable', async () => {
+      await monitorStep(monitor, 'Product is purchasable', async () => {
         const productPage = new ProductPage(page);
         await productPage.assertCoreContent();
         await productPage.assertVariationSelectorPresent();
@@ -109,54 +112,94 @@ test.describe('Merchant Center Health', () => {
     /**
      * Structured data is a separate test on purpose.
      *
-     * It is the one Merchant Center requirement that depends on the store's SEO
-     * configuration rather than on the storefront working, so it fails and
-     * recovers independently. Bundling it into the test above would let a known
-     * structured-data gap mask a genuine outage of the landing page itself.
+     * It depends on the store's SEO configuration rather than on the storefront
+     * working, so it must fail and recover independently. Bundling it into the
+     * test above would let a known structured-data gap mask a genuine outage of
+     * the landing page itself.
+     *
+     * The check distinguishes three states, because they need different
+     * responses and collapsing them produces false failures:
+     *
+     *  1. **Markup present and valid** - pass.
+     *  2. **Markup present but broken** (unparseable JSON-LD, missing required
+     *     fields, or a price that disagrees with the page) - *always* fails,
+     *     regardless of `MC_SCHEMA_REQUIRED`. This is a regression.
+     *  3. **No markup at all** - fails only when `MC_SCHEMA_REQUIRED=true`.
+     *     On this store that is currently the steady state, not a regression,
+     *     so it is annotated and skipped by default rather than paging somebody
+     *     every six hours about a condition that has not changed.
      */
-    test(`publishes schema.org Product markup: ${label}`, async ({ page }) => {
-      test.skip(
-        !config.merchantCenter.schemaRequired,
-        'MC_SCHEMA_REQUIRED=false — structured-data enforcement is deferred.',
-      );
-
+    test(`publishes schema.org Product markup: ${label}`, async ({ page }, testInfo) => {
       await page.goto(productUrl, { waitUntil: 'domcontentloaded' });
       await page.waitForLoadState('load').catch(() => undefined);
       await dismissOverlaysPersistently(page);
 
-      const data = await extractProductStructuredData(page);
+      const audit = await auditStructuredData(page);
 
-      expect(
-        data,
-        `${productUrl} publishes no schema.org Product markup (neither JSON-LD nor microdata). ` +
-          'Google Merchant Center reads price and availability from it; without it, items are ' +
-          'matched by crawling the page and are far more likely to be disapproved. ' +
-          'Set MC_SCHEMA_REQUIRED=false to defer this check while structured data is added.',
-      ).not.toBeNull();
-
-      const product = data as NonNullable<typeof data>;
+      await testInfo.attach('structured-data-audit.json', {
+        body: JSON.stringify(audit, null, 2),
+        contentType: 'application/json',
+      });
 
       // eslint-disable-next-line no-console -- surfaces in Checkly run logs
-      console.log(`[monitor] structured data (${product.source}): ${JSON.stringify(product)}`);
+      console.log(`[monitor] structured data audit for ${label}: ${JSON.stringify(audit)}`);
 
-      expect(product.name, 'schema.org Product has no name').toBeTruthy();
-      expect(product.price, 'schema.org Product offer has no price').toBeTruthy();
+      /*
+       * A JSON-LD block that exists but will not parse is unambiguously broken,
+       * and Google discards the whole block. Always a failure.
+       */
+      expect(
+        audit.malformedJsonLdBlocks,
+        `${productUrl} has unparseable JSON-LD. Google discards a block it cannot parse, so any ` +
+          'structured data in it is lost.',
+      ).toEqual([]);
+
+      if (!audit.product) {
+        const detail =
+          `${productUrl} publishes no Product structured data in any form: ` +
+          `${audit.jsonLdBlocks} JSON-LD block(s) ` +
+          `(types: ${audit.jsonLdTypes.join(', ') || 'none'}), no schema.org microdata, ` +
+          'and no Open Graph `product:` meta tags. ' +
+          'Merchant Center cannot verify price or availability by crawling this page.';
+
+        testInfo.annotations.push({ type: 'known-issue', description: detail });
+        // eslint-disable-next-line no-console -- keeps the gap visible in every run log
+        console.warn(`[monitor] KNOWN ISSUE: ${detail}`);
+
+        /*
+         * `MC_SCHEMA_REQUIRED` decides whether a total absence is an alert.
+         * Defaults to off: on this store the absence is the documented steady
+         * state, and a monitor that is red every six hours for an unchanged
+         * condition is a monitor people learn to ignore.
+         */
+        test.skip(
+          !config.merchantCenter.schemaRequired,
+          `${detail} Set MC_SCHEMA_REQUIRED=true to make this an alert once markup is added.`,
+        );
+
+        expect(audit.product, detail).not.toBeNull();
+        return;
+      }
+
+      const product = audit.product;
+
+      /* Present-but-incomplete is a regression and always fails. */
+      expect(
+        audit.missingFields,
+        `${productUrl} publishes ${product.source} Product data but is missing required ` +
+          `field(s): ${audit.missingFields.join(', ')}. Merchant Center requires all of them.`,
+      ).toEqual([]);
+
       expect(
         Number(product.price),
-        `schema.org price "${product.price}" is not a positive number`,
+        `Structured-data price "${product.price}" is not a positive number`,
       ).toBeGreaterThan(0);
 
       expect(
-        product.availability,
-        'schema.org Product offer declares no availability',
-      ).toBeTruthy();
-      expect(
         isAvailableForPurchase(product.availability),
-        `schema.org availability is "${product.availability}" — Merchant Center will treat this ` +
-          'product as unavailable.',
+        `Structured-data availability is "${product.availability}" - Merchant Center will treat ` +
+          'this product as unavailable.',
       ).toBe(true);
-
-      expect(product.image, 'schema.org Product declares no image').toBeTruthy();
 
       /*
        * A structured-data price that disagrees with the on-page price is the

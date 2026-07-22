@@ -241,7 +241,16 @@ export class CheckoutPage {
     await this.waitForOrderReviewToSettle();
   }
 
-  /** Reads the offered shipping methods and their prices. */
+  /**
+   * Reads the offered shipping methods and their prices.
+   *
+   * The price is read from the whole method **row**, not from the label. For a
+   * free rate this checkout puts "Free" inside the label; for a paid rate the
+   * label holds only the method name and the amount lives in a sibling
+   * `.wfacp_shipping_price`. Parsing the label alone therefore reports "no
+   * price" for every paid rate — which is what happens on any cart under the
+   * free-shipping threshold.
+   */
   async shippingMethods(): Promise<ShippingMethod[]> {
     const radios = this.page.locator('input[name^="shipping_method"]');
     const count = await radios.count();
@@ -251,17 +260,45 @@ export class CheckoutPage {
       for (let i = 0; i < count; i += 1) {
         const radio = radios.nth(i);
         const id = await radio.getAttribute('id');
-        const label = id
-          ? await this.page
-              .locator(`label[for="${id}"]`)
+
+        const labelText = id
+          ? normalize(
+              await this.page
+                .locator(`label[for="${id}"]`)
+                .first()
+                .innerText()
+                .catch(() => ''),
+            )
+          : '';
+
+        /* The row carries name and price together, whichever layout is used. */
+        const row = radio.locator(
+          'xpath=ancestor::*[self::li or contains(@class,"wfacp_single_shipping_method")][1]',
+        );
+        const rowText =
+          normalize(
+            await row
               .first()
               .innerText()
-              .catch(() => '')
-          : '';
-        const text = normalize(label);
+              .catch(() => ''),
+          ) || labelText;
+
+        const price =
+          normalize(
+            await row
+              .locator('.wfacp_shipping_price, .woocommerce-Price-amount')
+              .first()
+              .innerText()
+              .catch(() => ''),
+          ) ||
+          rowText.match(/free!?|\$\s?[\d,]+(?:\.\d{2})?/i)?.[0] ||
+          '';
+
+        const name = (labelText || rowText).replace(/\s*(free!?|\$\s?[\d,.]+)\s*$/i, '').trim();
+
         methods.push({
-          label: text.replace(/:?\s*(free|\$[\d.,]+)\s*$/i, '').trim() || text,
-          price: text.match(/free|\$\s?[\d,]+(?:\.\d{2})?/i)?.[0] ?? '',
+          label: name || rowText,
+          price,
           selected: await radio.isChecked(),
         });
       }
@@ -324,25 +361,44 @@ export class CheckoutPage {
     ).not.toHaveAttribute('aria-disabled', 'true');
   }
 
-  /** Parses the order summary panel. */
+  /**
+   * Parses the order summary panel.
+   *
+   * Row by row, not over a flattened blob. On a flattened string an unanchored
+   * `/total/` matches inside "Sub**total**" and silently reports the subtotal
+   * as the order total - invisible on a free-shipping cart where the two are
+   * equal, and wrong on every cart that pays for shipping.
+   */
   async readOrderSummary(): Promise<OrderSummary> {
-    const raw = normalize(await this.orderSummary.innerText());
-    const lines = (await this.orderSummary.innerText())
-      .split('\n')
-      .map((l) => l.trim())
+    const text = await this.orderSummary.innerText();
+    const raw = normalize(text);
+    const lines = text
+      .split(/\r?\n/)
+      .map((line) => normalize(line))
       .filter(Boolean);
 
+    /* Last matching row wins: WooCommerce prints the authoritative total last. */
+    const rowAmount = (label: RegExp): number | null => {
+      const row = [...lines].reverse().find((line) => label.test(line) && /\$\s?\d/.test(line));
+      return row ? parseMoney(row) : null;
+    };
+
     const productLine =
-      lines.find((l) => /\w{4,}/.test(l) && !/^(subtotal|shipping|total|\d+)$/i.test(l)) ?? '';
+      lines.find(
+        (line) => /[a-z]{4,}/i.test(line) && !/^(subtotal|shipping|total|qty|\d+)\b/i.test(line),
+      ) ?? '';
+
+    const shippingRow = lines.find((line) => /^shipping\b/i.test(line));
     const quantityMatch = raw.match(/(?:^|\s)(\d+)\s+\S/);
 
     return {
       raw,
       productLine,
       quantity: quantityMatch?.[1] ? Number(quantityMatch[1]) : null,
-      subtotal: extractAfterLabel(raw, /subtotal/i),
-      shipping: raw.match(/shipping\s+(free|\$\s?[\d,]+(?:\.\d{2})?)/i)?.[1] ?? '',
-      total: extractAfterLabel(raw, /(?:order\s+)?total/i),
+      subtotal: rowAmount(/\bsubtotal\b/i),
+      shipping: shippingRow?.match(/free!?|\$\s?[\d,]+(?:\.\d{2})?/i)?.[0] ?? '',
+      /* `\btotal\b` cannot match inside "Subtotal" - the preceding `b` blocks it. */
+      total: rowAmount(/(?:^|\s)(?:order\s+)?total\b/i),
     };
   }
 
@@ -362,6 +418,29 @@ export class CheckoutPage {
     ).not.toBeNull();
     expect(summary.total ?? 0, 'Order total should be greater than zero').toBeGreaterThan(0);
     expect(summary.shipping, 'Order summary should state a shipping cost').not.toBe('');
+
+    /*
+     * The total must at least cover the subtotal. This monitor applies no
+     * coupons, so a total below the subtotal means either the totals are being
+     * miscalculated or we are reading the wrong row — the exact failure that
+     * a paid-shipping cart exposed when `/total/` was matching "Subtotal".
+     */
+    if (summary.subtotal !== null && summary.total !== null) {
+      expect(
+        summary.total,
+        `Order total $${summary.total} is less than the subtotal $${summary.subtotal}. ` +
+          `Summary: ${summary.raw.slice(0, 300)}`,
+      ).toBeGreaterThanOrEqual(summary.subtotal - 0.01);
+
+      const shippingCost = parseMoney(summary.shipping);
+      if (shippingCost !== null && shippingCost > 0) {
+        expect(
+          summary.total,
+          `Order total $${summary.total} does not include the $${shippingCost} shipping charge ` +
+            `on top of the $${summary.subtotal} subtotal. Summary: ${summary.raw.slice(0, 300)}`,
+        ).toBeGreaterThanOrEqual(summary.subtotal + shippingCost - 0.01);
+      }
+    }
 
     return summary;
   }
@@ -411,11 +490,4 @@ export class CheckoutPage {
       .waitForURL((url) => !/\/checkout\/?$/.test(url.pathname), { timeout: timeoutMs })
       .catch(() => undefined);
   }
-}
-
-/** `"Subtotal $249.99 Shipping Free Total $249.99"` → the amount after a label. */
-function extractAfterLabel(text: string, label: RegExp): number | null {
-  const pattern = new RegExp(`${label.source}[^$]{0,30}(\\$\\s?[\\d,]+(?:\\.\\d{2})?)`, 'i');
-  const match = text.match(pattern);
-  return match?.[1] ? parseMoney(match[1]) : null;
 }

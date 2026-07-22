@@ -1,13 +1,17 @@
 import { test as base, expect, type Page, type TestInfo } from '@playwright/test';
-import { config } from './env';
+import { reportRunOutcome } from './alerting';
 import { PageDiagnostics } from './diagnostics';
+import { config } from './env';
+import { MonitorContext } from './monitor-context';
 import { CartPage } from './pages/cart-page';
 import { CheckoutPage } from './pages/checkout-page';
 import { ProductPage } from './pages/product-page';
 
 export interface MonitorFixtures {
-  /** Diagnostics wired to the page for the whole test, auto-attached on finish. */
+  /** Diagnostics wired to the page for the whole test. */
   diagnostics: PageDiagnostics;
+  /** Run metadata that ends up in the alert payload. */
+  monitor: MonitorContext;
   productPage: ProductPage;
   cartPage: CartPage;
   checkoutPage: CheckoutPage;
@@ -16,9 +20,11 @@ export interface MonitorFixtures {
 /**
  * The monitoring test harness.
  *
- * Every test gets a page with diagnostics already attached, so a failure always
- * ships the console log, the failed requests and the final URL alongside the
- * trace and screenshot Playwright captures.
+ * Every test gets a page with diagnostics attached and a run context that
+ * accumulates the failed step, the product under test and the performance
+ * metrics. On completion the two are combined into the alert payload, so a
+ * failing monitor always ships its own evidence without the spec having to
+ * remember to do anything.
  */
 export const test = base.extend<MonitorFixtures>({
   /**
@@ -47,16 +53,21 @@ export const test = base.extend<MonitorFixtures>({
     await use(page);
   },
 
-  diagnostics: async ({ page }, use, testInfo) => {
+  monitor: async ({ page: _page }, use, testInfo) => {
+    /* `titlePath[1]` is the describe block — i.e. the monitor's name. */
+    const context = new MonitorContext(testInfo.titlePath[1] ?? testInfo.title);
+    context.device = testInfo.project.name;
+    await use(context);
+  },
+
+  /*
+   * Ordered after `monitor` so this fixture tears down *first*, which is what
+   * lets the alert payload see the final test status.
+   */
+  diagnostics: async ({ page, monitor }, use, testInfo) => {
     const diagnostics = new PageDiagnostics(page, config.baseUrl);
     await use(diagnostics);
-
-    /* Evidence is attached unconditionally — a passing run's log is useful too. */
-    await diagnostics.attachTo(testInfo);
-    await testInfo.attach('final-url.txt', {
-      body: page.url(),
-      contentType: 'text/plain',
-    });
+    await reportRunOutcome(page, testInfo, monitor, diagnostics);
     diagnostics.dispose();
   },
 
@@ -78,8 +89,8 @@ export { expect };
 /**
  * Captures a labelled screenshot into the report.
  *
- * Playwright already screenshots on failure; this is for the intermediate
- * states (cart, filled checkout) that make a failure diagnosable after the fact.
+ * Playwright screenshots on failure; this is for the intermediate states (cart,
+ * filled checkout) that make a failure diagnosable after the fact.
  */
 export async function captureScreenshot(
   page: Page,

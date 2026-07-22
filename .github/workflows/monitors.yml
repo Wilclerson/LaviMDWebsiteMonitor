@@ -47,6 +47,9 @@ env:
   WC_API_URL: ${{ vars.WC_API_URL }}
   WC_CONSUMER_KEY: ${{ secrets.WC_CONSUMER_KEY }}
   WC_CONSUMER_SECRET: ${{ secrets.WC_CONSUMER_SECRET }}
+  PRODUCT_URLS: ${{ vars.PRODUCT_URLS }}
+  WP_ADMIN_USER: ${{ secrets.WP_ADMIN_USER }}
+  WP_ADMIN_PASSWORD: ${{ secrets.WP_ADMIN_PASSWORD }}
 
 jobs:
   verify:
@@ -73,11 +76,21 @@ jobs:
       - name: Check formatting
         run: npm run format:check
 
-      - name: Monitor #1 — Checkout Health
+      # Pure logic, no browser: the rules that decide whether a production
+      # order may be cancelled. Runs first because it is the cheapest and
+      # guards the highest-risk code in the repository.
+      - name: Unit tests (order-identity safety rules)
+        run: npm run test:unit
+
+      - name: Monitor #1 — Checkout Health (desktop + mobile)
         run: npm run test:checkout
 
       - name: Merchant Center Health
         run: npm run test:merchant
+
+      # Skips cleanly unless WP_ADMIN_USER / WP_ADMIN_PASSWORD are configured.
+      - name: Admin Health
+        run: npm run test:admin
 
       # Visual baselines are platform-specific: snapshots captured on macOS or
       # Windows will not match Linux rendering. This step is informational until

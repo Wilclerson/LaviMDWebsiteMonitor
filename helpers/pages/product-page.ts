@@ -229,8 +229,16 @@ export class ProductPage {
     const label = normalize(await card.innerText());
     await card.click();
 
-    /* The CTA price is what the shopper is quoted; wait for it to catch up. */
-    await this.page.waitForTimeout(500);
+    /*
+     * Wait for the card to report itself selected, then for the CTA to quote a
+     * price. Polling on the real state beats a fixed sleep: it is faster when
+     * the page is quick and still correct when it is slow.
+     */
+    await expect(card, 'Tier card should be marked selected after clicking').toHaveClass(
+      /is-selected/,
+      { timeout: 15_000 },
+    );
+
     await expect
       .poll(async () => this.priceText(), {
         timeout: 15_000,

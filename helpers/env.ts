@@ -47,8 +47,28 @@ function stripTrailingSlash(url: string): string {
   return url.replace(/\/+$/, '');
 }
 
+function csv(value: string): string[] {
+  return value
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
 const baseUrl = stripTrailingSlash(optional('BASE_URL', 'https://lavimd.store'));
 const productUrl = optional('PRODUCT_URL', `${baseUrl}/product/glow-injection/`);
+
+/**
+ * The pool the checkout monitors buy from.
+ *
+ * Rotating across products is what catches a single broken variation, a
+ * product-specific template fault or one item quietly going out of stock —
+ * failures that a monitor pinned to one URL will never see. `PRODUCT_URL`
+ * remains the fixed product used for visual baselines, which must not rotate.
+ */
+const productPool = (() => {
+  const pool = csv(optional('PRODUCT_URLS', ''));
+  return pool.length > 0 ? pool : [productUrl];
+})();
 
 export interface TestCustomer {
   firstName: string;
@@ -71,12 +91,17 @@ export interface TestCustomer {
  */
 export const config = {
   baseUrl,
+  /** The fixed product used for visual baselines. */
   productUrl,
+  /** The rotating pool the checkout monitors buy from. */
+  productPool,
 
   urls: {
     home: `${baseUrl}/`,
     cart: `${baseUrl}/cart/`,
     checkout: optional('CHECKOUT_URL', `${baseUrl}/checkout/`),
+    login: `${baseUrl}/wp-login.php`,
+    admin: `${baseUrl}/wp-admin/`,
   },
 
   /**
@@ -105,16 +130,45 @@ export const config = {
     skipCleanup: optionalBoolean('SKIP_ORDER_CLEANUP', false),
   },
 
+  /**
+   * WordPress admin credentials for the Admin Health monitor.
+   *
+   * The monitor is read-only, but these still grant full admin access — they
+   * are optional so the rest of the suite runs without them, and the monitor
+   * skips rather than fails when they are absent.
+   */
+  admin: {
+    username: process.env.WP_ADMIN_USER?.trim() ?? '',
+    password: process.env.WP_ADMIN_PASSWORD?.trim() ?? '',
+  },
+
   merchantCenter: {
-    urls: optional('MERCHANT_CENTER_URLS', productUrl)
-      .split(',')
-      .map((u) => u.trim())
-      .filter(Boolean),
-    schemaRequired: optionalBoolean('MC_SCHEMA_REQUIRED', true),
+    urls: csv(optional('MERCHANT_CENTER_URLS', productUrl)),
+    /**
+     * Whether a *completely absent* Product schema fails the run.
+     *
+     * Defaults to `false` because lavimd.store currently publishes none at all
+     * (see README §"Structured data"). That is a real, documented gap — but it
+     * is a static condition, not a regression, and alerting on it every six
+     * hours would train people to ignore this monitor. Schema that is present
+     * but broken or inconsistent still fails regardless of this flag, because
+     * that *is* a regression. Flip to `true` once markup is in place.
+     */
+    schemaRequired: optionalBoolean('MC_SCHEMA_REQUIRED', false),
   },
 
   performance: {
+    /** TTFB budget for cacheable pages: homepage, product, category. */
     ttfbBudgetMs: optionalNumber('PERF_BUDGET_TTFB_MS', 1500),
+    /**
+     * TTFB budget for pages WooCommerce excludes from page caching.
+     *
+     * Cart, checkout and wp-admin are rendered per-session on every request, so
+     * they run an order of magnitude slower than the cached catalogue — around
+     * 1.2–1.6s here versus ~70ms. Holding them to the cached budget produces
+     * alerts on ordinary variance, which is how a monitor loses its audience.
+     */
+    ttfbUncachedBudgetMs: optionalNumber('PERF_BUDGET_TTFB_UNCACHED_MS', 4000),
     lcpBudgetMs: optionalNumber('PERF_BUDGET_LCP_MS', 4000),
     loadBudgetMs: optionalNumber('PERF_BUDGET_LOAD_MS', 30000),
     /**
@@ -126,6 +180,14 @@ export const config = {
      * The value is always recorded; TTFB and LCP are what actually gate a run.
      */
     enforceLoadBudget: optionalBoolean('PERF_ENFORCE_LOAD_BUDGET', false),
+    /**
+     * Whether a budget breach fails the run, or only warns.
+     *
+     * Off by default. A single navigation timing cannot separate a slow store
+     * from a busy runner — see the note on `assertWithinBudget`. Metrics are
+     * always recorded and reported either way.
+     */
+    enforceBudgets: optionalBoolean('PERF_ENFORCE_BUDGETS', false),
   },
 
   visual: {
