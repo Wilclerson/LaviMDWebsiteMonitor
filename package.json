@@ -1,0 +1,48 @@
+{
+  "name": "lavimd-website-monitor",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Production monitoring platform for the Lavi MD WooCommerce store (Playwright + Checkly IaC).",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "_comment_test": "`npm test` deliberately excludes payment-handoff: it places a real WooCommerce order. Run it explicitly with `npm run test:handoff`.",
+    "test": "playwright test --project=checkout-health --project=visual-health --project=merchant-center",
+    "test:all": "playwright test",
+    "test:checkout": "playwright test tests/checkout-health.spec.ts",
+    "test:handoff": "playwright test tests/payment-handoff.spec.ts",
+    "test:visual": "playwright test tests/visual-health.spec.ts",
+    "test:merchant": "playwright test tests/merchant-center.spec.ts",
+    "test:headed": "playwright test --headed",
+    "test:ui": "playwright test --ui",
+    "test:stability": "playwright test tests/checkout-health.spec.ts --repeat-each=3 --workers=1",
+    "visual:update": "playwright test tests/visual-health.spec.ts --update-snapshots",
+    "report": "playwright show-report",
+    "checkly:test": "checkly test",
+    "checkly:test:record": "checkly test --record",
+    "checkly:deploy": "checkly deploy",
+    "checkly:deploy:preview": "checkly deploy --preview",
+    "checkly:destroy": "checkly destroy",
+    "lint": "eslint . --max-warnings=0",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "typecheck": "tsc --noEmit",
+    "verify": "npm run typecheck && npm run lint && npm run format:check",
+    "postinstall": "playwright install --with-deps chromium || playwright install chromium"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.0",
+    "@types/node": "^22.10.0",
+    "@typescript-eslint/eslint-plugin": "^8.18.0",
+    "@typescript-eslint/parser": "^8.18.0",
+    "checkly": "^5.0.0",
+    "dotenv": "^16.4.7",
+    "eslint": "^8.57.1",
+    "eslint-config-prettier": "^9.1.0",
+    "prettier": "^3.4.2",
+    "typescript": "^5.7.2"
+  }
+}

@@ -1,0 +1,6 @@
+# Prettier enforces LF (`endOfLine: "lf"`), and CI runs `format:check` on Linux.
+# Normalising here keeps a Windows checkout from failing that check.
+* text=auto eol=lf
+
+# Visual baselines are binary — never touch their bytes.
+*.png binary

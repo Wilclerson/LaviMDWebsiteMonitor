@@ -1,0 +1,198 @@
+name: Monitors
+
+# Two jobs with different jobs to do:
+#
+#   verify   — runs on every push/PR. Type-checks, lints, and runs the monitors
+#              that are safe to run repeatedly (they never create an order).
+#   deploy   — runs on main only, after verify passes. Pushes the monitor
+#              definitions to Checkly via Infrastructure as Code.
+#
+# Monitor #2 (payment-handoff) is deliberately NOT run in CI: it places a real
+# WooCommerce order. It is scheduled by Checkly, where cleanup credentials are
+# configured, and can be triggered here by hand via workflow_dispatch.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_payment_handoff:
+        description: 'Also run Monitor #2 (places a REAL order, then cancels it)'
+        type: boolean
+        default: false
+      update_visual_baselines:
+        description: 'Regenerate Linux visual baselines and commit them'
+        type: boolean
+        default: false
+
+concurrency:
+  group: monitors-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE_URL: ${{ vars.BASE_URL }}
+  PRODUCT_URL: ${{ vars.PRODUCT_URL }}
+  MERCHANT_CENTER_URLS: ${{ vars.MERCHANT_CENTER_URLS }}
+  EXPECTED_PAYMENT_DOMAIN: ${{ vars.EXPECTED_PAYMENT_DOMAIN }}
+  TEST_EMAIL: ${{ vars.TEST_EMAIL }}
+  TEST_PHONE: ${{ vars.TEST_PHONE }}
+  TEST_ADDRESS: ${{ vars.TEST_ADDRESS }}
+  TEST_CITY: ${{ vars.TEST_CITY }}
+  TEST_STATE: ${{ vars.TEST_STATE }}
+  TEST_ZIP: ${{ vars.TEST_ZIP }}
+  MONITORING_MARKER: ${{ vars.MONITORING_MARKER }}
+  MC_SCHEMA_REQUIRED: ${{ vars.MC_SCHEMA_REQUIRED }}
+  WC_API_URL: ${{ vars.WC_API_URL }}
+  WC_CONSUMER_KEY: ${{ secrets.WC_CONSUMER_KEY }}
+  WC_CONSUMER_SECRET: ${{ secrets.WC_CONSUMER_SECRET }}
+
+jobs:
+  verify:
+    name: Type-check, lint and run safe monitors
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Monitor #1 — Checkout Health
+        run: npm run test:checkout
+
+      - name: Merchant Center Health
+        run: npm run test:merchant
+
+      # Visual baselines are platform-specific: snapshots captured on macOS or
+      # Windows will not match Linux rendering. This step is informational until
+      # baselines are generated on Linux (see README).
+      - name: Monitor #3 — Visual Health
+        run: npm run test:visual
+        continue-on-error: true
+
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 14
+
+  # Checkly and CI run Linux; a baseline captured on macOS or Windows will never
+  # match. This job is how Linux baselines get into the repository — run it once
+  # after setup, and again after any intentional design change.
+  update-visual-baselines:
+    name: Regenerate Linux visual baselines
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: github.event_name == 'workflow_dispatch' && inputs.update_visual_baselines
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Regenerate baselines
+        run: npm run visual:update
+
+      - name: Commit updated baselines
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add tests/**-snapshots/
+          if git diff --cached --quiet; then
+            echo "Baselines already up to date."
+            exit 0
+          fi
+          git commit -m "chore: regenerate Linux visual baselines"
+          git push origin HEAD:${{ github.ref_name }}
+
+  payment-handoff:
+    name: Monitor #2 — Hosted Payment Handoff (creates a real order)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: github.event_name == 'workflow_dispatch' && inputs.run_payment_handoff
+    needs: verify
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Refuse to run without cleanup credentials
+        run: |
+          if [ -z "$WC_CONSUMER_KEY" ] || [ -z "$WC_CONSUMER_SECRET" ]; then
+            echo "::error::Monitor #2 creates a real order. Configure the WC_CONSUMER_KEY and" \
+                 "WC_CONSUMER_SECRET repository secrets so the order can be cancelled automatically."
+            exit 1
+          fi
+
+      - name: Monitor #2 — Hosted Payment Handoff
+        run: npm run test:handoff
+
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-payment-handoff
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 14
+
+  deploy:
+    name: Deploy monitors to Checkly
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: production
+    env:
+      CHECKLY_API_KEY: ${{ secrets.CHECKLY_API_KEY }}
+      CHECKLY_ACCOUNT_ID: ${{ secrets.CHECKLY_ACCOUNT_ID }}
+      ALERT_EMAIL: ${{ vars.ALERT_EMAIL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Deploy to Checkly
+        run: npx checkly deploy --force
