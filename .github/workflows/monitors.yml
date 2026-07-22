@@ -48,8 +48,6 @@ env:
   WC_CONSUMER_KEY: ${{ secrets.WC_CONSUMER_KEY }}
   WC_CONSUMER_SECRET: ${{ secrets.WC_CONSUMER_SECRET }}
   PRODUCT_URLS: ${{ vars.PRODUCT_URLS }}
-  WP_ADMIN_USER: ${{ secrets.WP_ADMIN_USER }}
-  WP_ADMIN_PASSWORD: ${{ secrets.WP_ADMIN_PASSWORD }}
 
 jobs:
   verify:
@@ -87,10 +85,6 @@ jobs:
 
       - name: Merchant Center Health
         run: npm run test:merchant
-
-      # Skips cleanly unless WP_ADMIN_USER / WP_ADMIN_PASSWORD are configured.
-      - name: Admin Health
-        run: npm run test:admin
 
       # Visual baselines are platform-specific: snapshots captured on macOS or
       # Windows will not match Linux rendering. This step is informational until

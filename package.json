@@ -9,7 +9,7 @@
   },
   "scripts": {
     "_comment_test": "`npm test` deliberately excludes payment-handoff: it places a real WooCommerce order. Run it explicitly with `npm run test:handoff`.",
-    "test": "playwright test --project=unit --project=checkout-health-desktop --project=checkout-health-mobile --project=visual-health --project=merchant-center --project=admin-health",
+    "test": "playwright test --project=unit --project=checkout-health-desktop --project=checkout-health-mobile --project=visual-health --project=merchant-center",
     "test:all": "playwright test",
     "test:unit": "playwright test --project=unit",
     "test:checkout": "playwright test --project=checkout-health-desktop --project=checkout-health-mobile",
@@ -18,7 +18,6 @@
     "test:handoff": "playwright test --project=payment-handoff",
     "test:visual": "playwright test --project=visual-health",
     "test:merchant": "playwright test --project=merchant-center",
-    "test:admin": "playwright test --project=admin-health",
     "test:headed": "playwright test --headed",
     "test:ui": "playwright test --ui",
     "test:stability": "playwright test --project=checkout-health-desktop --project=checkout-health-mobile --repeat-each=3 --workers=1",

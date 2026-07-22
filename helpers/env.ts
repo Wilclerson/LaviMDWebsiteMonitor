@@ -100,8 +100,6 @@ export const config = {
     home: `${baseUrl}/`,
     cart: `${baseUrl}/cart/`,
     checkout: optional('CHECKOUT_URL', `${baseUrl}/checkout/`),
-    login: `${baseUrl}/wp-login.php`,
-    admin: `${baseUrl}/wp-admin/`,
   },
 
   /**
@@ -128,18 +126,6 @@ export const config = {
     consumerKey: process.env.WC_CONSUMER_KEY?.trim() ?? '',
     consumerSecret: process.env.WC_CONSUMER_SECRET?.trim() ?? '',
     skipCleanup: optionalBoolean('SKIP_ORDER_CLEANUP', false),
-  },
-
-  /**
-   * WordPress admin credentials for the Admin Health monitor.
-   *
-   * The monitor is read-only, but these still grant full admin access — they
-   * are optional so the rest of the suite runs without them, and the monitor
-   * skips rather than fails when they are absent.
-   */
-  admin: {
-    username: process.env.WP_ADMIN_USER?.trim() ?? '',
-    password: process.env.WP_ADMIN_PASSWORD?.trim() ?? '',
   },
 
   merchantCenter: {

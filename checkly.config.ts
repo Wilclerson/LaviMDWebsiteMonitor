@@ -1,9 +1,11 @@
 import { defineConfig } from 'checkly';
 import {
   AlertEscalationBuilder,
+  type AlertChannel,
   EmailAlertChannel,
   Frequency,
   RetryStrategyBuilder,
+  SmsAlertChannel,
 } from 'checkly/constructs';
 import * as dotenv from 'dotenv';
 
@@ -14,25 +16,39 @@ dotenv.config();
  *
  * `sendRecovery: true` is the important flag: it closes the loop when the store
  * comes back, so whoever was paged is told the incident is over instead of
- * having to go and check. Add Slack/PagerDuty by declaring more channels here
- * and listing them in `alertChannels` below.
+ * having to go and check.
  *
- * The channel is only declared when `ALERT_EMAIL` is set, so `checkly deploy`
- * never creates a channel pointing at a placeholder address.
+ * Each channel is only declared when its environment variable is set, so
+ * `checkly deploy` never creates a channel pointing at a placeholder.
  */
-const alertChannels = process.env.ALERT_EMAIL
-  ? [
-      new EmailAlertChannel('lavimd-email-alerts', {
-        address: process.env.ALERT_EMAIL,
-        sendFailure: true,
-        sendRecovery: true,
-        sendDegraded: false,
-        /* Warn about an expiring certificate long before shoppers see an error. */
-        sslExpiry: true,
-        sslExpiryThreshold: 30,
-      }),
-    ]
-  : [];
+const alertChannels: AlertChannel[] = [];
+
+if (process.env.ALERT_EMAIL) {
+  alertChannels.push(
+    new EmailAlertChannel('lavimd-email-alerts', {
+      address: process.env.ALERT_EMAIL,
+      sendFailure: true,
+      sendRecovery: true,
+      sendDegraded: false,
+      /* Warn about an expiring certificate long before shoppers see an error. */
+      sslExpiry: true,
+      sslExpiryThreshold: 30,
+    }),
+  );
+}
+
+if (process.env.ALERT_PHONE) {
+  alertChannels.push(
+    new SmsAlertChannel('lavimd-sms-alerts', {
+      phoneNumber: process.env.ALERT_PHONE,
+      sendFailure: true,
+      sendRecovery: true,
+      /* SSL warnings belong in email — an SMS 30 days out is just noise. */
+      sendDegraded: false,
+      sslExpiry: false,
+    }),
+  );
+}
 
 /**
  * Checkly project definition — Infrastructure as Code for the Lavi MD monitors.
@@ -58,8 +74,6 @@ function checkEnvironment(): Array<{ key: string; value: string; locked?: boolea
     { key: 'PRODUCT_URL' },
     { key: 'PRODUCT_URLS' },
     { key: 'EXPECTED_PAYMENT_DOMAIN' },
-    { key: 'WP_ADMIN_USER', locked: true },
-    { key: 'WP_ADMIN_PASSWORD', locked: true },
     { key: 'TEST_EMAIL' },
     { key: 'TEST_PHONE' },
     { key: 'TEST_ADDRESS' },
@@ -138,57 +152,47 @@ export default defineConfig({
        */
       {
         logicalId: 'checkout-health-desktop',
-        name: 'Monitor #1 — Checkout Health (desktop)',
+        name: 'Checkout Health Desktop',
         pwProjects: 'checkout-health-desktop',
         frequency: Frequency.EVERY_30M,
         tags: ['lavimd', 'checkout', 'critical', 'desktop'],
       },
       {
         logicalId: 'checkout-health-mobile',
-        name: 'Monitor #1 — Checkout Health (mobile)',
+        name: 'Checkout Health Mobile',
         pwProjects: 'checkout-health-mobile',
         frequency: Frequency.EVERY_30M,
         tags: ['lavimd', 'checkout', 'critical', 'mobile'],
       },
       {
         logicalId: 'payment-handoff',
-        name: 'Monitor #2 — Hosted Payment Handoff',
+        name: 'Payment Handoff',
         pwProjects: 'payment-handoff',
         /*
-         * Checkly has no 4-hour cadence — the supported steps are 3h, 6h, 12h.
-         * 3h is the nearest option that does not *reduce* the requested
-         * coverage; switch to `EVERY_6H` if eight synthetic orders a day is
-         * more churn than the store wants.
+         * Requested cadence was 4 hours. Checkly does not offer one: its
+         * schedule steps are 30m, 1h, 2h, 3h, 6h, 12h, 24h. EVERY_3H is the
+         * nearest value that does not *reduce* coverage of the payment
+         * handoff, at the cost of 8 synthetic orders a day instead of 6.
+         *
+         * To trade coverage for fewer orders (4 a day), change this single
+         * line to `Frequency.EVERY_6H` and redeploy.
          */
         frequency: Frequency.EVERY_3H,
         tags: ['lavimd', 'payment', 'critical', 'creates-order'],
       },
       {
         logicalId: 'visual-health',
-        name: 'Monitor #3 — Visual Health',
+        name: 'Visual Health',
         pwProjects: 'visual-health',
         frequency: Frequency.EVERY_6H,
         tags: ['lavimd', 'visual'],
       },
       {
-        logicalId: 'merchant-center-health',
-        name: 'Merchant Center Health',
+        logicalId: 'merchant-landing-page-health',
+        name: 'Merchant Landing Page Health',
         pwProjects: 'merchant-center',
         frequency: Frequency.EVERY_6H,
         tags: ['lavimd', 'merchant-center', 'seo'],
-      },
-      {
-        logicalId: 'admin-health',
-        name: 'Admin Health',
-        pwProjects: 'admin-health',
-        /*
-         * Once a day. The back office only needs to work during working hours,
-         * and a 24-hour cadence means the check lands each morning — before
-         * anyone tries to ship the day's orders and discovers the hard way
-         * that a plugin update broke the Orders screen overnight.
-         */
-        frequency: Frequency.EVERY_24H,
-        tags: ['lavimd', 'admin', 'back-office'],
       },
     ],
   },

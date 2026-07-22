@@ -118,10 +118,5 @@ export default defineConfig({
       testMatch: /merchant-center\.spec\.ts/,
       use: desktop,
     },
-    {
-      name: 'admin-health',
-      testMatch: /admin-health\.spec\.ts/,
-      use: desktop,
-    },
   ],
 });

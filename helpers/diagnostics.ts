@@ -88,7 +88,23 @@ const URL_IN_TEXT = /https?:\/\/[^\s'"()<>]+/g;
  * navigated away". It is not evidence of a broken store, so it is collected but
  * not treated as a failure.
  */
-const BENIGN_NETWORK_ERRORS = /ERR_ABORTED|ERR_BLOCKED_BY_CLIENT|ERR_BLOCKED_BY_RESPONSE/i;
+const BENIGN_NETWORK_ERRORS =
+  /ERR_ABORTED|ERR_BLOCKED_BY_CLIENT|ERR_BLOCKED_BY_RESPONSE|ERR_NETWORK_IO_SUSPENDED|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED/i;
+
+/**
+ * Errors that mean the machine running the monitor lost connectivity, not that
+ * the store broke.
+ *
+ * These fire when the runner's network adapter suspends or the connection
+ * changes underneath the browser. Every request in flight fails at once, which
+ * looks exactly like a total outage — so they are identified explicitly rather
+ * than reported as a store fault.
+ */
+const RUNNER_NETWORK_LOSS =
+  /ERR_NETWORK_IO_SUSPENDED|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED/i;
+
+/** JS exceptions that are downstream symptoms of the runner losing the network. */
+const NETWORK_SYMPTOM_ERRORS = /Failed to fetch|NetworkError|Load failed|ERR_NETWORK/i;
 
 function hostOf(url: string): string {
   try {
@@ -206,9 +222,27 @@ export class PageDiagnostics {
     };
   }
 
-  /** Uncaught JS exceptions — always the store's own fault, never filtered. */
+  /**
+   * True when this run lost its own network connectivity mid-flight.
+   *
+   * Used to avoid reporting the runner's problem as the store's.
+   */
+  runnerLostNetwork(): boolean {
+    return this.failures.some((f) => RUNNER_NETWORK_LOSS.test(f.errorText));
+  }
+
+  /**
+   * Uncaught JS exceptions — the store's own fault, with one exception.
+   *
+   * When the runner's network drops, every in-flight `fetch` rejects and the
+   * store's scripts throw `TypeError: Failed to fetch` in bulk. Those are
+   * symptoms of the runner, not defects in the store, so they are suppressed
+   * *only* when a runner-side network loss was actually observed in the same
+   * run. Any other uncaught error is still reported.
+   */
   fatalJsErrors(): ConsoleEntry[] {
-    return this.pageErrorEntries;
+    if (!this.runnerLostNetwork()) return this.pageErrorEntries;
+    return this.pageErrorEntries.filter((e) => !NETWORK_SYMPTOM_ERRORS.test(e.text));
   }
 
   /**
@@ -220,7 +254,12 @@ export class PageDiagnostics {
    * message references is somebody else's, the store is not at fault.
    */
   significantConsoleErrors(): ConsoleEntry[] {
+    const lostNetwork = this.runnerLostNetwork();
+
     return this.consoleEntries.filter((entry) => {
+      /* See `fatalJsErrors` — the runner's own network loss is not a store fault. */
+      if (lostNetwork && NETWORK_SYMPTOM_ERRORS.test(entry.text)) return false;
+
       const referenced = [
         ...(entry.location.match(URL_IN_TEXT) ?? [entry.location]),
         ...(entry.text.match(URL_IN_TEXT) ?? []),

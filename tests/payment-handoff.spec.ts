@@ -6,48 +6,69 @@ import { HostedPaymentPage } from '../helpers/pages/hosted-payment-page';
 import { defaultIdentity, WooCommerceClient, type WooOrder } from '../helpers/woocommerce';
 
 /**
- * MONITOR #2 — Hosted Payment Handoff (every 4 hours)
+ * PAYMENT HANDOFF — every 3 hours in Checkly
  *
  * The only monitor that clicks Place Order, and therefore the only one that
  * creates a real WooCommerce order.
  *
  * Safety model, in order:
  *
- *  1. The run refuses to start unless it can clean up afterwards — either
- *     WooCommerce API credentials are present, or the operator has explicitly
- *     opted into leaving orders behind with `SKIP_ORDER_CLEANUP=true`.
+ *  1. The run refuses to start unless EXPECTED_PAYMENT_DOMAIN, TEST_EMAIL and
+ *     MONITORING_MARKER are all explicitly set, and unless it can clean up
+ *     afterwards (WooCommerce credentials present, or `SKIP_ORDER_CLEANUP=true`
+ *     set deliberately).
  *  2. Before submitting, the monitoring marker is stamped into the order so the
  *     resulting order is self-identifying in the WooCommerce admin.
  *  3. Cleanup runs in `afterEach` so it happens even when an assertion fails
  *     part-way through the payment page.
- *  4. Cancellation re-verifies identity per order and refuses anything that
- *     is not unambiguously ours. See `helpers/woocommerce.ts`.
+ *  4. Cancellation re-verifies identity per order and refuses anything that is
+ *     not unambiguously ours — both the email AND the marker must match. See
+ *     `helpers/woocommerce.ts`.
  *
  * Payment is never completed: no button on the hosted page is ever clicked and
  * no card details are ever entered.
  */
-test.describe('Monitor #2 — Hosted Payment Handoff', () => {
+test.describe('Payment Handoff', () => {
   /* One order per run, and never in parallel with itself. */
   test.describe.configure({ mode: 'serial' });
 
   let expectedDomain: string;
 
+  /**
+   * Preflight. This monitor creates a real order, so it refuses to start unless
+   * every value needed to place it *and* to identify it again for cleanup is
+   * explicitly configured.
+   *
+   * `TEST_EMAIL` and `MONITORING_MARKER` are demanded here even though they
+   * have defaults elsewhere: they are the two credentials that cleanup matches
+   * on, and running with a defaulted value would create an order this code
+   * could not confidently prove was its own.
+   */
   test.beforeAll(() => {
-    expectedDomain = requirePaymentDomain();
+    const missing = (
+      ['EXPECTED_PAYMENT_DOMAIN', 'TEST_EMAIL', 'MONITORING_MARKER'] as const
+    ).filter((key) => !process.env[key]?.trim());
+
+    if (missing.length > 0) {
+      throw new Error(
+        `Payment Handoff refuses to run: ${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} not set. ` +
+          'EXPECTED_PAYMENT_DOMAIN is what proves the checkout handed off to the right host; ' +
+          'TEST_EMAIL and MONITORING_MARKER are the two credentials cleanup uses to prove an ' +
+          'order is ours before cancelling it. None may be left to a default.',
+      );
+    }
 
     if (!hasWooCommerceCredentials() && !config.woocommerce.skipCleanup) {
       throw new Error(
-        'Monitor #2 places a real order and refuses to run without a way to cancel it. ' +
+        'Payment Handoff places a real order and refuses to run without a way to cancel it. ' +
           'Set WC_CONSUMER_KEY and WC_CONSUMER_SECRET, or set SKIP_ORDER_CLEANUP=true to ' +
           'explicitly accept that orders will be left in the store for manual cleanup.',
       );
     }
+
+    expectedDomain = requirePaymentDomain();
   });
 
-  /*
-   * Cleanup lives in afterEach, not at the end of the test body, so an order is
-   * still cancelled when the hosted payment page fails its assertions.
-   */
   /**
    * Whether this run actually submitted an order.
    *
@@ -63,6 +84,10 @@ test.describe('Monitor #2 — Hosted Payment Handoff', () => {
     orderWasPlaced = false;
   });
 
+  /*
+   * Cleanup lives in afterEach, not at the end of the test body, so an order is
+   * still cancelled when the hosted payment page fails its assertions.
+   */
   test.afterEach(async () => {
     if (config.woocommerce.skipCleanup) {
       // eslint-disable-next-line no-console -- surfaces in Checkly run logs

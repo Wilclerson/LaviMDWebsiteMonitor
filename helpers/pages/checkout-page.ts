@@ -317,8 +317,33 @@ export class CheckoutPage {
     return methods;
   }
 
-  /** Asserts at least one shipping method is offered, with a stated price. */
+  /**
+   * Asserts at least one shipping method is offered, with a stated price.
+   *
+   * Polls rather than reading once. WooCommerce recalculates rates over AJAX
+   * after the address is entered, and the review panel is briefly empty (or
+   * priced-but-stale) while it does. A single read races that recalculation and
+   * fails intermittently — which on a monitor means a false alert about
+   * shipping being unavailable when it is merely a second late.
+   */
   async assertShippingMethodsAvailable(): Promise<ShippingMethod[]> {
+    await this.waitForOrderReviewToSettle();
+
+    await expect
+      .poll(
+        async () => {
+          const current = await this.shippingMethods();
+          return current.filter((m) => m.price !== '').length;
+        },
+        {
+          timeout: 45_000,
+          message:
+            'WooCommerce never offered a priced shipping method for the synthetic address. ' +
+            'A shopper at this address could not complete an order.',
+        },
+      )
+      .toBeGreaterThan(0);
+
     const methods = await this.shippingMethods();
     expect(
       methods.length,
