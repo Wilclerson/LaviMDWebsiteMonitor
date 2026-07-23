@@ -175,14 +175,14 @@ CI never runs Monitor #2 automatically — it creates a real order, so it is opt
 | ---------------------------- | ------ | ------------------------ | ------------------------- |
 | Checkout Health Desktop      | 30 min | **No**                   | `checkout-health-desktop` |
 | Checkout Health Mobile       | 30 min | **No**                   | `checkout-health-mobile`  |
-| Payment Handoff              | 3 h¹   | **Yes**, then cancels it | `payment-handoff`         |
+| Payment Handoff              | 6 h¹   | **Yes**, then cancels it | `payment-handoff`         |
 | Visual Health                | 6 h    | No                       | `visual-health`           |
 | Merchant Landing Page Health | 6 h    | No                       | `merchant-center`         |
 
-¹ **Requested cadence was 4 hours; Checkly does not offer one.** Its schedule steps are 30m, 1h, 2h,
-3h, 6h, 12h, 24h. `EVERY_3H` is the nearest value that does not _reduce_ coverage of the payment
-handoff, at the cost of 8 synthetic orders a day instead of 6. To trade coverage for fewer orders
-(4 a day), change that single line in `checkly.config.ts` to `Frequency.EVERY_6H` and redeploy.
+¹ **Requested cadence was 4 hours; Checkly does not offer one.** Its schedule steps are 30m, 1h,
+2h, 3h, 6h, 12h, 24h. `EVERY_6H` was chosen over `EVERY_3H` because this is the only monitor
+that creates a real WooCommerce order: 6h keeps that to 4 synthetic orders a day instead of 8,
+at the cost of slower detection of a broken payment handoff.
 
 ### Checkout Health (Desktop + Mobile)
 

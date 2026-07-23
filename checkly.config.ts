@@ -170,14 +170,15 @@ export default defineConfig({
         pwProjects: 'payment-handoff',
         /*
          * Requested cadence was 4 hours. Checkly does not offer one: its
-         * schedule steps are 30m, 1h, 2h, 3h, 6h, 12h, 24h. EVERY_3H is the
-         * nearest value that does not *reduce* coverage of the payment
-         * handoff, at the cost of 8 synthetic orders a day instead of 6.
+         * schedule steps are 30m, 1h, 2h, 3h, 6h, 12h, 24h.
          *
-         * To trade coverage for fewer orders (4 a day), change this single
-         * line to `Frequency.EVERY_6H` and redeploy.
+         * EVERY_6H chosen deliberately over EVERY_3H: this is the only monitor
+         * that creates a real WooCommerce order, and 6h keeps that to 4
+         * synthetic orders a day instead of 8. Detection of a broken payment
+         * handoff is correspondingly slower — up to 6 hours plus the alert
+         * threshold — which is the accepted trade.
          */
-        frequency: Frequency.EVERY_3H,
+        frequency: Frequency.EVERY_6H,
         tags: ['lavimd', 'payment', 'critical', 'creates-order'],
       },
       {
