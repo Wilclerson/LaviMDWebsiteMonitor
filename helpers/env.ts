@@ -186,15 +186,55 @@ export const config = {
  * defaulted: a wrong value here would make Monitor #2 accept a redirect to an
  * attacker-controlled or misconfigured host.
  */
-export function requirePaymentDomain(): string {
-  const raw = required(
-    'EXPECTED_PAYMENT_DOMAIN',
-    'Set it to the hostname of your hosted payment page, e.g. `pay.processor.com`.',
-  );
+function normaliseHostname(raw: string): string {
   return raw
+    .trim()
     .replace(/^https?:\/\//, '')
     .replace(/\/.*$/, '')
+    .replace(/:\d+$/, '')
     .toLowerCase();
+}
+
+/**
+ * The hostnames the checkout is allowed to hand off to.
+ *
+ * An allowlist rather than a single value because this store's processor
+ * rotates its checkout domain. Pinning one hostname would fail every run after
+ * a rotation; accepting any hostname would delete the protection entirely,
+ * since the point of this check is to notice a redirect to a host that is not
+ * the payment provider at all.
+ *
+ * So: rotations are handled by adding the new hostname here, and a redirect to
+ * anywhere unlisted still fails loudly and names the host it landed on.
+ *
+ * `EXPECTED_PAYMENT_DOMAINS` (plural) is the current variable;
+ * `EXPECTED_PAYMENT_DOMAIN` is still read so an existing single-value
+ * configuration keeps working.
+ */
+export function requirePaymentDomains(): string[] {
+  const raw = [
+    ...csv(process.env.EXPECTED_PAYMENT_DOMAINS ?? ''),
+    ...csv(process.env.EXPECTED_PAYMENT_DOMAIN ?? ''),
+  ];
+
+  const domains = [...new Set(raw.map(normaliseHostname).filter(Boolean))];
+
+  if (domains.length === 0) {
+    throw new MissingConfigError(
+      'EXPECTED_PAYMENT_DOMAINS',
+      'Set it to a comma-separated list of the hostnames your hosted payment page may use, ' +
+        'e.g. `pay.processor.com,checkout.processor.com`. Every host your processor rotates ' +
+        'through must be listed.',
+    );
+  }
+
+  return domains;
+}
+
+/** True when `hostname` is one of the allowed payment hosts, or a subdomain of one. */
+export function isAllowedPaymentHost(hostname: string, allowed: string[]): boolean {
+  const host = normaliseHostname(hostname);
+  return allowed.some((domain) => host === domain || host.endsWith(`.${domain}`));
 }
 
 export function requireWooCommerceCredentials(): { key: string; secret: string; apiUrl: string } {

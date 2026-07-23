@@ -1,4 +1,5 @@
 import { expect, type Locator, type Page, type Response } from '@playwright/test';
+import { config, isAllowedPaymentHost } from '../env';
 import { assertNoRedirectLoop, assertNotBlank, assertNotChallengePage } from '../page-health';
 import { normalize, parseMoney } from '../text';
 
@@ -45,13 +46,10 @@ export class HostedPaymentPage {
    * The chain is recorded so a redirect loop can be distinguished from a slow
    * but healthy handoff.
    */
-  static async waitForHandoff(
-    page: Page,
-    expectedDomain: string,
-    timeoutMs = 90_000,
-  ): Promise<HandoffResult> {
+  static async waitForHandoff(page: Page, timeoutMs = 90_000): Promise<HandoffResult> {
     const startedAt = Date.now();
     const redirectChain: string[] = [page.url()];
+    const storeHost = new URL(config.baseUrl).hostname.toLowerCase();
     let status: number | null = null;
 
     const onResponse = (response: Response): void => {
@@ -62,7 +60,15 @@ export class HostedPaymentPage {
     page.on('response', onResponse);
 
     try {
-      await page.waitForURL((url) => url.hostname.toLowerCase().endsWith(expectedDomain), {
+      /*
+       * Wait for the browser to leave the store, not for one specific host.
+       * The processor rotates its checkout domain, so waiting for a named host
+       * would time out on every rotation and report only "never arrived".
+       * Landing anywhere off-store is the signal; whether that destination is
+       * *allowed* is then decided by `assertHandoffIsSound`, which can name the
+       * actual host in its failure message.
+       */
+      await page.waitForURL((url) => !url.hostname.toLowerCase().endsWith(storeHost), {
         timeout: timeoutMs,
       });
     } finally {
@@ -82,8 +88,15 @@ export class HostedPaymentPage {
     };
   }
 
-  /** Asserts the handoff went to the expected host, over HTTPS, without looping. */
-  static assertHandoffIsSound(result: HandoffResult, expectedDomain: string): void {
+  /**
+   * Asserts the handoff went to an allowed host, over HTTPS, without looping.
+   *
+   * The allowlist is what stops a hijacked or misconfigured redirect from being
+   * accepted silently. When the processor rotates to a new domain this fails —
+   * deliberately — and the message names the host so the fix is obvious: add it
+   * to `EXPECTED_PAYMENT_DOMAINS` once you have confirmed it really is yours.
+   */
+  static assertHandoffIsSound(result: HandoffResult, allowedDomains: string[]): void {
     const url = new URL(result.finalUrl);
 
     expect(url.protocol, `Payment page must be served over HTTPS, got ${result.finalUrl}`).toBe(
@@ -91,9 +104,13 @@ export class HostedPaymentPage {
     );
 
     expect(
-      result.hostname.endsWith(expectedDomain),
-      `Checkout handed off to "${result.hostname}" but EXPECTED_PAYMENT_DOMAIN is "${expectedDomain}". ` +
-        `Redirect chain: ${result.redirectChain.join(' → ')}`,
+      isAllowedPaymentHost(result.hostname, allowedDomains),
+      `Checkout handed off to "${result.hostname}", which is not in EXPECTED_PAYMENT_DOMAINS ` +
+        `(${allowedDomains.join(', ')}). ` +
+        'If your payment provider has rotated its checkout domain, confirm that this host really ' +
+        `is theirs and then add "${result.hostname}" to EXPECTED_PAYMENT_DOMAINS. ` +
+        `If you do not recognise it, treat this as a possible hijacked redirect and investigate ` +
+        `before paying anything. Redirect chain: ${result.redirectChain.join(' → ')}`,
     ).toBe(true);
 
     assertNoRedirectLoop(result.redirectChain);

@@ -73,7 +73,7 @@ function checkEnvironment(): Array<{ key: string; value: string; locked?: boolea
     { key: 'BASE_URL' },
     { key: 'PRODUCT_URL' },
     { key: 'PRODUCT_URLS' },
-    { key: 'EXPECTED_PAYMENT_DOMAIN' },
+    { key: 'EXPECTED_PAYMENT_DOMAINS' },
     { key: 'TEST_EMAIL' },
     { key: 'TEST_PHONE' },
     { key: 'TEST_ADDRESS' },
@@ -88,8 +88,11 @@ function checkEnvironment(): Array<{ key: string; value: string; locked?: boolea
     { key: 'MERCHANT_CENTER_URLS' },
     { key: 'MC_SCHEMA_REQUIRED' },
     { key: 'PERF_BUDGET_TTFB_MS' },
+    { key: 'PERF_BUDGET_TTFB_UNCACHED_MS' },
     { key: 'PERF_BUDGET_LCP_MS' },
     { key: 'PERF_BUDGET_LOAD_MS' },
+    { key: 'PERF_ENFORCE_BUDGETS' },
+    { key: 'PERF_ENFORCE_LOAD_BUDGET' },
     { key: 'VISUAL_MAX_DIFF_PIXEL_RATIO' },
   ];
 

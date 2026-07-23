@@ -1,4 +1,9 @@
-import { config, hasWooCommerceCredentials, requirePaymentDomain } from '../helpers/env';
+import {
+  config,
+  hasWooCommerceCredentials,
+  isAllowedPaymentHost,
+  requirePaymentDomains,
+} from '../helpers/env';
 import { captureScreenshot, expect, test } from '../helpers/fixtures';
 import { walkToReadyCheckout } from '../helpers/journeys/checkout-journey';
 import { monitorStep } from '../helpers/monitor-context';
@@ -6,14 +11,14 @@ import { HostedPaymentPage } from '../helpers/pages/hosted-payment-page';
 import { defaultIdentity, WooCommerceClient, type WooOrder } from '../helpers/woocommerce';
 
 /**
- * PAYMENT HANDOFF — every 3 hours in Checkly
+ * PAYMENT HANDOFF — every 6 hours in Checkly
  *
  * The only monitor that clicks Place Order, and therefore the only one that
  * creates a real WooCommerce order.
  *
  * Safety model, in order:
  *
- *  1. The run refuses to start unless EXPECTED_PAYMENT_DOMAIN, TEST_EMAIL and
+ *  1. The run refuses to start unless EXPECTED_PAYMENT_DOMAINS, TEST_EMAIL and
  *     MONITORING_MARKER are all explicitly set, and unless it can clean up
  *     afterwards (WooCommerce credentials present, or `SKIP_ORDER_CLEANUP=true`
  *     set deliberately).
@@ -32,7 +37,7 @@ test.describe('Payment Handoff', () => {
   /* One order per run, and never in parallel with itself. */
   test.describe.configure({ mode: 'serial' });
 
-  let expectedDomain: string;
+  let allowedDomains: string[];
 
   /**
    * Preflight. This monitor creates a real order, so it refuses to start unless
@@ -45,14 +50,20 @@ test.describe('Payment Handoff', () => {
    * could not confidently prove was its own.
    */
   test.beforeAll(() => {
-    const missing = (
-      ['EXPECTED_PAYMENT_DOMAIN', 'TEST_EMAIL', 'MONITORING_MARKER'] as const
-    ).filter((key) => !process.env[key]?.trim());
+    const hasPaymentDomains = Boolean(
+      process.env.EXPECTED_PAYMENT_DOMAINS?.trim() || process.env.EXPECTED_PAYMENT_DOMAIN?.trim(),
+    );
+
+    const missing: string[] = [];
+    if (!hasPaymentDomains) missing.push('EXPECTED_PAYMENT_DOMAINS');
+    for (const key of ['TEST_EMAIL', 'MONITORING_MARKER'] as const) {
+      if (!process.env[key]?.trim()) missing.push(key);
+    }
 
     if (missing.length > 0) {
       throw new Error(
         `Payment Handoff refuses to run: ${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} not set. ` +
-          'EXPECTED_PAYMENT_DOMAIN is what proves the checkout handed off to the right host; ' +
+          'EXPECTED_PAYMENT_DOMAINS is what proves the checkout handed off to a host you approved; ' +
           'TEST_EMAIL and MONITORING_MARKER are the two credentials cleanup uses to prove an ' +
           'order is ours before cancelling it. None may be left to a default.',
       );
@@ -66,7 +77,7 @@ test.describe('Payment Handoff', () => {
       );
     }
 
-    expectedDomain = requirePaymentDomain();
+    allowedDomains = requirePaymentDomains();
   });
 
   /**
@@ -121,7 +132,7 @@ test.describe('Payment Handoff', () => {
       if (orderWasPlaced) {
         expect(
           cancelled.length,
-          `Monitor #2 submitted an order but cleanup cancelled nothing. Look for a recent ` +
+          `Payment Handoff submitted an order but cleanup cancelled nothing. Look for a recent ` +
             `pending order billed to ${config.customer.email} whose customer note contains ` +
             `"${config.monitoringMarker}", and cancel it by hand. ` +
             `Skipped candidates this run: ${skipped.length}.`,
@@ -171,7 +182,7 @@ test.describe('Payment Handoff', () => {
       monitor,
       'Redirect reaches the hosted payment page',
       async () => {
-        const result = await HostedPaymentPage.waitForHandoff(page, expectedDomain);
+        const result = await HostedPaymentPage.waitForHandoff(page);
 
         // eslint-disable-next-line no-console -- surfaces in Checkly run logs
         console.log(
@@ -179,7 +190,7 @@ test.describe('Payment Handoff', () => {
             `${result.redirectChain.join(' → ')}`,
         );
 
-        HostedPaymentPage.assertHandoffIsSound(result, expectedDomain);
+        HostedPaymentPage.assertHandoffIsSound(result, allowedDomains);
         await testInfo.attach('handoff.json', {
           body: JSON.stringify(result, null, 2),
           contentType: 'application/json',
@@ -187,7 +198,10 @@ test.describe('Payment Handoff', () => {
         return result;
       },
     );
-    expect(handoff.hostname).toContain(expectedDomain);
+    expect(
+      isAllowedPaymentHost(handoff.hostname, allowedDomains),
+      `Payment page host "${handoff.hostname}" is not in the approved list`,
+    ).toBe(true);
 
     const hostedPage = new HostedPaymentPage(page);
 
